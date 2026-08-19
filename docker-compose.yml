@@ -1,0 +1,51 @@
+# Local development stack ([A8]). Offline-first: every dependency runs in a
+# container, no cloud services, no outbound network required to boot. Pinned
+# digests are omitted here for readability; the dev-env lockfile pins them.
+#
+# `make dev-up` starts this; `make dev-reset` wipes volumes for a clean slate.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: airuntime
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: airuntime
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airuntime"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  nats:
+    image: nats:2-alpine
+    command: ["-js", "-sd", "/data"]
+    ports:
+      - "4222:4222"
+    volumes:
+      - natsdata:/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: airuntime
+      MINIO_ROOT_PASSWORD: devsecret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+volumes:
+  pgdata:
+  natsdata:
+  miniodata:

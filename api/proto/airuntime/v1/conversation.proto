@@ -1,0 +1,52 @@
+// ConversationService is a PUBLIC, stable T1 surface ([20 §3], [ADR-0017]).
+// Identity and authorization travel in request METADATA, not these messages
+// ([18 §3.4], [20 §9]); request bodies carry only the operation payload.
+syntax = "proto3";
+
+package airuntime.v1;
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/v1;airuntimev1";
+
+// ConversationService owns the conversation aggregate's public operations
+// ([20 §3]). ListTurns and DeleteConversation are specified in the catalogue
+// and added additively in their own increments.
+service ConversationService {
+  // CreateConversation opens a new conversation for the caller's tenant.
+  rpc CreateConversation(CreateConversationRequest) returns (CreateConversationResponse);
+
+  // GetConversation loads a conversation by id, scoped to the caller's tenant.
+  rpc GetConversation(GetConversationRequest) returns (GetConversationResponse);
+}
+
+// ConversationState is the lifecycle enum. UNSPECIFIED is the proto3 zero value
+// and is never emitted by the server.
+enum ConversationState {
+  CONVERSATION_STATE_UNSPECIFIED = 0;
+  CONVERSATION_STATE_ACTIVE = 1;
+  CONVERSATION_STATE_CLOSED = 2;
+}
+
+message CreateConversationRequest {
+  // subject is the human-facing label for the conversation.
+  string subject = 1;
+  // idempotency_key is required on this Create RPC ([20 §4.1]); a repeated key
+  // within the retention window returns the original result. A missing key is
+  // Invalid, never silent best-effort.
+  string idempotency_key = 2;
+}
+
+message CreateConversationResponse {
+  string conversation_id = 1;
+  ConversationState state = 2;
+}
+
+message GetConversationRequest {
+  string conversation_id = 1;
+}
+
+message GetConversationResponse {
+  string conversation_id = 1;
+  string subject = 2;
+  ConversationState state = 3;
+  int32 turn_count = 4;
+}

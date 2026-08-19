@@ -1,0 +1,127 @@
+// The wire shape of a Capability descriptor ([05 §3.2.2]) — what a plugin
+// presents at registration, and what the runtime carries internally as
+// internal/domain/capability.Descriptor's Go counterpart. This is T0 wire:
+// frozen within a major version, since every SDK generated from it must keep
+// working ([21 §5.1]).
+//
+// `semantics` and `tags` are OPAQUE strings here too, matching the domain
+// rule they carry in Go: this proto package never interprets them, only
+// carries them ([05 §3.2.2] "A core switch over a semantic verb would be a
+// [ADR-0000 P1] violation").
+syntax = "proto3";
+
+package airuntime.plugin.v1;
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/plugin/v1;pluginv1";
+
+// CapabilityKind is the closed set of the nine plugin registration surfaces
+// ([05 §3.1]). CAPABILITY_KIND_UNSPECIFIED is the required proto3 zero value
+// and is never emitted for a registered capability.
+enum CapabilityKind {
+  CAPABILITY_KIND_UNSPECIFIED = 0;
+  CAPABILITY_KIND_TOOL = 1;
+  CAPABILITY_KIND_KNOWLEDGE_SOURCE = 2;
+  CAPABILITY_KIND_PROMPT = 3;
+  CAPABILITY_KIND_AGENT = 4;
+  CAPABILITY_KIND_EVENT_HANDLER = 5;
+  CAPABILITY_KIND_MEMORY_PROVIDER = 6;
+  CAPABILITY_KIND_POLICY = 7;
+  CAPABILITY_KIND_WORKFLOW_NODE = 8;
+  CAPABILITY_KIND_VALIDATOR = 9;
+}
+
+// SideEffectClass is the closed set governing gating, retryability, and
+// confirmation ([05 §3.2.2], [09 §1]).
+enum SideEffectClass {
+  SIDE_EFFECT_CLASS_UNSPECIFIED = 0;
+  SIDE_EFFECT_CLASS_READ = 1;
+  SIDE_EFFECT_CLASS_WRITE = 2;
+  SIDE_EFFECT_CLASS_DESTRUCTIVE = 3;
+  SIDE_EFFECT_CLASS_EXTERNAL_EFFECT = 4;
+}
+
+// CapabilityDependency is a requirement on another capability, expressed as
+// WHAT is needed — never a concrete ID — so composition does not couple two
+// plugins together ([05 §3.2.2]).
+message CapabilityDependency {
+  // kind the dependency requires.
+  CapabilityKind kind = 1;
+  // required_scopes the dependency requires.
+  repeated string required_scopes = 2;
+  // side_effect_class the dependency requires, when constrained.
+  SideEffectClass side_effect_class = 3;
+}
+
+// CapabilityDeprecation marks a descriptor for managed migration
+// ([05 §3.2.2]).
+message CapabilityDeprecation {
+  // replacement_kind names what should be used instead, in requirement
+  // shape — never a concrete ID, the same rule CapabilityDependency follows.
+  CapabilityKind replacement_kind = 1;
+  // replacement_tags further describe the replacement.
+  repeated string replacement_tags = 2;
+  // sunset_at is an RFC 3339 date string, opaque to the runtime — display
+  // only.
+  string sunset_at = 3;
+  // reason is a human-readable deprecation note.
+  string reason = 4;
+}
+
+// CapabilityExample is one input/output exemplar ([05 §3.2.2]).
+message CapabilityExample {
+  // input is opaque JSON, validated against input_schema at admission.
+  bytes input = 1;
+  // output is opaque JSON, validated against output_schema at admission.
+  bytes output = 2;
+  // note is a human-readable annotation.
+  string note = 3;
+}
+
+// CapabilityDescriptor is the single most important schema in the platform
+// ([05 §3.2.2]) — the wire counterpart of
+// internal/domain/capability.Descriptor. Every field here is DATA: none of
+// it is interpreted by the runtime beyond structural comparison and
+// authorization.
+message CapabilityDescriptor {
+  // id is "<plugin>.<name>", namespaced by the plugin's reverse-DNS name so
+  // two plugins cannot collide on the same ID ([05 §3.3.4]).
+  string id = 1;
+  // kind determines which subsystem consumes this capability.
+  CapabilityKind kind = 2;
+  // version is the SemVer of the CONTRACT ([ADR-0000 V6]), not the plugin
+  // build.
+  string version = 3;
+  // summary is a one-line natural-language statement of what this
+  // capability does — the primary selection signal.
+  string summary = 4;
+  // semantics is an opaque, plugin-defined structured-intent string: verbs,
+  // object classes, preconditions, postconditions.
+  string semantics = 5;
+  // tags are free-form, plugin-defined labels for filtering.
+  repeated string tags = 6;
+  // input_schema is a JSON Schema document, opaque to the runtime.
+  bytes input_schema = 7;
+  // output_schema is a JSON Schema document, opaque to the runtime.
+  bytes output_schema = 8;
+  // side_effect_class gates retryability and confirmation.
+  SideEffectClass side_effect_class = 9;
+  // idempotent reports whether repeated invocation with identical arguments
+  // is safe.
+  bool idempotent = 10;
+  // required_scopes a principal must hold to invoke this capability
+  // ([05 §3.4.3] "authorization before selection").
+  repeated string required_scopes = 11;
+  // cost_hint_micros is the expected cost, in currency-less micros (10^-6
+  // units), for planner budgeting.
+  int64 cost_hint_micros = 12;
+  // latency_hint_p50_ms is the expected p50 latency.
+  int64 latency_hint_p50_ms = 13;
+  // latency_hint_p99_ms is the expected p99 latency.
+  int64 latency_hint_p99_ms = 14;
+  // dependencies are requirements on other capabilities.
+  repeated CapabilityDependency dependencies = 15;
+  // examples aid selection quality and eval fixtures.
+  repeated CapabilityExample examples = 16;
+  // deprecation is set when this descriptor is being phased out.
+  optional CapabilityDeprecation deprecation = 17;
+}

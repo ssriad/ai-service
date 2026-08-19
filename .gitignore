@@ -1,0 +1,3 @@
+# Build artifacts and local scratch.
+/.make/
+# buf.image.bin is the breaking-change baseline and IS committed.

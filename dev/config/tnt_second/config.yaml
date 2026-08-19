@@ -1,0 +1,12 @@
+# tnt_second — a second tenant proving isolation ([A8 seed]). Its behavior
+# config intentionally conflicts with tnt_local so cross-tenant bleed is
+# visible in tests.
+tenant_id: tnt_second
+display_name: "Second Dev Tenant"
+principals:
+  - subject: user-1
+    scopes:
+      - conversation.start
+      - conversation.read
+behaviors:
+  tone: formal

@@ -1,0 +1,22 @@
+# Frozen ground truth for the calibration corpus.
+domain: library
+
+labels:
+  - goal_id: L001
+    acceptable: [library.retrieve_document@1.0.0]
+    preferred: library.retrieve_document@1.0.0
+  - goal_id: L002
+    acceptable: [library.search_documents@1.0.0]
+    preferred: library.search_documents@1.0.0
+  - goal_id: L003
+    acceptable: [library.retrieve_document@1.0.0, library.notify_subscribers@1.0.0]
+    chain: [library.retrieve_document@1.0.0, library.notify_subscribers@1.0.0]
+  - goal_id: L004
+    acceptable: []
+    none: true
+  - goal_id: L005
+    acceptable: []
+    vague: true
+  - goal_id: L006
+    acceptable: [library.list_revisions@1.0.0]
+    preferred: library.list_revisions@1.0.0

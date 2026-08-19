@@ -1,0 +1,18 @@
+# tnt_local — the primary development tenant ([A8 seed]).
+# The fake ConfigurationProvider ([P19]) serves these values over gRPC; the
+# runtime owns none of them. This file doubles as the consumer reference: it
+# shows exactly what a real consuming application must supply.
+tenant_id: tnt_local
+display_name: "Local Dev Tenant"
+principals:
+  # A fully-scoped operator.
+  - subject: user-1
+    scopes:
+      - conversation.start
+      - conversation.read
+  # An intentionally under-scoped principal, to exercise Denied paths ([A8]).
+  - subject: user-underscoped
+    scopes:
+      - conversation.read
+behaviors:
+  tone: neutral

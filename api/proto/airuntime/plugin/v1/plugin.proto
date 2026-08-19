@@ -1,0 +1,159 @@
+// The runtime → plugin contract ([04 §3.6] "Runtime → Plugin, gRPC,
+// airuntime.plugin.v1, Public, frozen wire format"). This is the ONLY way
+// the runtime calls INTO a plugin instance: handshake at admission, a health
+// probe on the lifecycle's own cadence, and capability invocation at
+// dispatch time ([05 §3.4.1], [05 §3.3.2]).
+//
+// T0 wire, frozen within a major version, ABI range [N-1, N]
+// ([ADR-0000 V2], [21 §5.1]) — a plugin built against ABI N-1 must keep
+// working against a runtime advertising ABI N.
+syntax = "proto3";
+
+package airuntime.plugin.v1;
+
+import "airuntime/plugin/v1/descriptor.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/plugin/v1;pluginv1";
+
+// Plugin is implemented by every plugin instance. The runtime is always the
+// client of this service; a plugin never calls another plugin directly
+// ([04 §3.6.1] "Plugin → Plugin: Forbidden directly").
+service PluginService {
+  // Handshake is called once per instance at startup, before any capability
+  // is admitted ([05 §3.2.1] "Presented once at handshake"). The manifest
+  // returned here is validated wholesale: "a manifest with one invalid
+  // capability registers nothing" ([05 §3.2.1]).
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+
+  // Health is polled on the lifecycle's own cadence to drive the
+  // Active/Degraded/Quarantined state machine ([05 §3.4]). A plugin that
+  // stops responding is treated as unhealthy, not as an error to propagate.
+  rpc Health(HealthRequest) returns (HealthResponse);
+
+  // Invoke dispatches one capability invocation. The runtime narrows the
+  // ExecutionContext before every call ([05 §3.6]); the plugin never
+  // receives raw claims, a memory handle, or the caller's full deadline.
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+}
+
+// HandshakeRequest carries the host's own ABI so the plugin can confirm
+// compatibility before returning its manifest ([05 §3.2.1] "Host ABI range
+// overlap").
+message HandshakeRequest {
+  // host_abi_version is the runtime's current ABI.
+  int32 host_abi_version = 1;
+}
+
+// HandshakeResponse carries the plugin's full self-description
+// ([05 §3.2.1]). Configuration schema, supported workflow definitions, and
+// resource declarations are deliberately NOT modeled here yet — this
+// increment builds the identity/versioning/capability subset the Lifecycle
+// Manager and Capability Registry need ([internal/domain/capreg.Manifest]'s
+// own scope note); those fields are additive extensions when a later
+// increment needs them ([21 §5] additive-only compatibility).
+message HandshakeResponse {
+  // name is the plugin's reverse-DNS, publisher-scoped, immutable identity.
+  string name = 1;
+  // display_name is a human-readable name.
+  string display_name = 2;
+  // publisher identifies who built this plugin.
+  string publisher = 3;
+  // version is this plugin build's SemVer.
+  string version = 4;
+  // abi_version is the ABI this plugin was built against.
+  int32 abi_version = 5;
+  // min_host_abi is the lowest host ABI this plugin supports.
+  int32 min_host_abi = 6;
+  // max_host_abi is the highest host ABI this plugin supports.
+  int32 max_host_abi = 7;
+  // capabilities are validated and admitted ATOMICALLY — one invalid entry
+  // means none are admitted ([05 §3.2.1]).
+  repeated CapabilityDescriptor capabilities = 8;
+}
+
+// HealthRequest carries no fields today; reserved as a message (not a bare
+// Empty) so future health-probe parameters are additive.
+message HealthRequest {}
+
+// HealthStatus is the closed set a plugin instance reports about itself.
+// The runtime's own lifecycle state machine ([05 §3.4]) is derived from
+// this signal plus the breaker's own observation of call failures — a
+// plugin reporting HEALTHY does not override a breaker that has already
+// opened from observed failures.
+enum HealthStatus {
+  HEALTH_STATUS_UNSPECIFIED = 0;
+  HEALTH_STATUS_HEALTHY = 1;
+  HEALTH_STATUS_DEGRADED = 2;
+  HEALTH_STATUS_UNHEALTHY = 3;
+}
+
+message HealthResponse {
+  // status is the plugin's self-reported health.
+  HealthStatus status = 1;
+  // detail is a short, stable, content-free reason for a non-healthy
+  // status — never free-form message text or content, matching
+  // domain/model.Health's own Detail field convention.
+  string detail = 2;
+}
+
+// InvokeRequest carries one capability invocation. arguments are opaque
+// bytes, validated against the capability's input_schema BEFORE this call
+// is made ([09 §3.6.1] "Argument validation precedes policy evaluation") —
+// the plugin receives already-validated arguments, never raw untrusted
+// input.
+message InvokeRequest {
+  // capability_id being invoked.
+  string capability_id = 1;
+  // capability_version pins the exact contract version resolved at planning
+  // time ([05 §3.7.2] "Pinning happens at planning time").
+  string capability_version = 2;
+  // arguments are opaque JSON, already validated against input_schema.
+  bytes arguments = 3;
+  // context is the NARROWED ExecutionContext ([05 §3.6]) — never the
+  // caller's raw claims or full deadline.
+  NarrowedContext context = 4;
+}
+
+// NarrowedContext is what crosses the plugin boundary from
+// ExecutionContext, per [05 §3.6]'s field-by-field table. Fields the table
+// marks "Never" (raw claims token, memory handle) have NO corresponding
+// field here — there is nowhere to put them, which is what makes "never
+// crosses" a wire-level guarantee rather than a convention a caller could
+// forget.
+message NarrowedContext {
+  // tenant_id — always present ([05 §3.6] "Yes. Always").
+  string tenant_id = 1;
+  // principal_subject is an opaque identifier only ([05 §3.6] "Opaque
+  // identifier only").
+  string principal_subject = 2;
+  // granted_scopes are NARROWED to only scopes relevant to the invoked
+  // capability ([05 §3.6] "Narrowed").
+  repeated string granted_scopes = 3;
+  // correlation_id joins plugin spans to the runtime trace ([05 §3.6]).
+  string correlation_id = 4;
+  // trace_id joins plugin spans to the runtime trace.
+  string trace_id = 5;
+  // deadline_unix_millis is the invocation's deadline, STRICTLY LESS than
+  // the caller's remaining time ([05 §3.6] "Yes, shortened. Always strictly
+  // less than the caller's remaining time").
+  int64 deadline_unix_millis = 6;
+  // budget_cost_micros_remaining is the SLICE allocated to this invocation
+  // ([05 §3.6] "Narrowed. The slice allocated to this invocation"), not the
+  // run's total remaining budget.
+  int64 budget_cost_micros_remaining = 7;
+  // recursion_depth is incremented on each plugin→host→plugin hop, bounding
+  // the chain ([05 §3.6] "Yes, incremented. Bounds plugin→host→plugin
+  // chains").
+  int32 recursion_depth = 8;
+}
+
+// InvokeResponse carries the capability's result. Streaming results
+// ([09 §3.12]) are a later extension — this increment's Invoke is
+// buffered-only, matching how the M3 gateway's Complete (buffered) shipped
+// before CompleteStream.
+message InvokeResponse {
+  // result is opaque JSON, to be validated against output_schema by the
+  // caller ([09 §3.11] "Results are validated against output_schema. A
+  // violation is a tool failure, not a warning").
+  bytes result = 1;
+}

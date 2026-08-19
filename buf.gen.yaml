@@ -1,0 +1,12 @@
+# Code generation ([21 §2]). Generated code lives under gen/<lang>/ and is never
+# edited and never imported by L1/L2. Checked in so building the platform needs
+# no proto toolchain — only `make proto` (on contract change) needs buf.
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-go
+    out: gen/go
+    opt: paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: gen/go
+    opt: paths=source_relative

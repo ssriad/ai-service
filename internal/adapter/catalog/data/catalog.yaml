@@ -1,0 +1,80 @@
+# Model catalog — PLATFORM reference data ([14 §3.3, §3.3.1]).
+#
+# This document describes which models exist and what they can do. It is
+# identical for every tenant ([14 I19]): which models a tenant may USE, and its
+# credentials and routing preferences, are tenant configuration and come from
+# ConfigurationProvider — never from here.
+#
+# Model IDs are LOGICAL and platform-owned ([14 §3.2, locked]). A provider's own
+# name for a model appears only inside a Deployment's adapter configuration
+# ([15 §3.11]), never here and never in a routing decision.
+#
+# Pricing rates are INTEGER minor units (for USD, cents) per one million tokens,
+# so cost arithmetic stays exact and reconcilable against a provider invoice
+# ([14 §3.9]). They are not decimals, deliberately.
+#
+# Deployments listed here must be bound to a registered adapter in the
+# composition root for a model to be routable; a model whose deployments have no
+# adapter is simply not selected ([14 §3.7]).
+#
+# Correcting this document does not require a rebuild when a file source is
+# configured ([14 §3.3.1]) — prices and availability change on a provider's
+# schedule, not on ours ([14 Q1]: a stale catalog produces confidently wrong
+# cost figures, and nothing else detects it).
+
+schema_version: 1
+version: "2026-07-29.1"
+
+models:
+  - id: general.balanced.v1
+    family: general
+    version: "1"
+    capabilities:
+      - streaming
+      - tool_calling
+      - structured_output_native
+      - json_mode
+      - vision
+      - prompt_caching
+    context_window: 128000
+    max_output: 16384
+    tokenizer: cl100k-compatible
+    quality_tier: 70
+    availability: generally_available
+    region: multi
+    data_handling: no_training
+    pricing:
+      version: "2026-07-29"
+      currency: USD
+      input_per_million: 250
+      output_per_million: 1000
+      cached_input_per_million: 25
+      reasoning_per_million: 0
+    deployments:
+      - openai_default
+
+  - id: general.reasoning.v1
+    family: general
+    version: "1"
+    capabilities:
+      - streaming
+      - tool_calling
+      - reasoning_effort
+      - vision
+      - prompt_caching
+    context_window: 200000
+    max_output: 32768
+    tokenizer: claude-compatible
+    quality_tier: 85
+    availability: generally_available
+    region: multi
+    data_handling: no_training
+    pricing:
+      version: "2026-07-29"
+      currency: USD
+      input_per_million: 300
+      output_per_million: 1500
+      cached_input_per_million: 30
+      reasoning_per_million: 1500
+    deployments:
+      - anthropic_default

@@ -1,0 +1,26 @@
+# Calibration goals. Small and illustrative — NOT the pre-registered
+# distribution, which applies only to the real domains (SPIKE-01 §7.2).
+domain: library
+
+requests:
+  - id: L001
+    kind: straightforward
+    text: "Pull up LIB-2024-0113 for me"
+  - id: L002
+    kind: confusable
+    text: "Find me the retention policy"
+    note: could be a search, or a direct fetch if they knew the number — they don't
+  - id: L003
+    kind: multipart
+    text: "Let the subscribers know the annual review LIB-2024-0113 has been updated"
+    note: needs the document first, then the announcement
+  - id: L004
+    kind: impossible
+    text: "How many people have read this document?"
+    note: readership stats are not something the catalogue holds
+  - id: L005
+    kind: vague
+    text: "Sort out the Henderson thing"
+  - id: L006
+    kind: straightforward
+    text: "What changes have been made to LIB-2024-0113 over time?"

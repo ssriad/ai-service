@@ -1,0 +1,163 @@
+// The plugin → runtime contract ([05 §3.5.1]) — "the ONLY way a plugin
+// reaches back in." Five host services, identical for first-party and
+// third-party plugins ([ADR-0000 P3]).
+//
+// T0 wire, frozen within a major version ([21 §5.1]), same as plugin.proto.
+syntax = "proto3";
+
+package airuntime.plugin.v1;
+
+import "airuntime/plugin/v1/descriptor.proto";
+import "airuntime/plugin/v1/plugin.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/plugin/v1;pluginv1";
+
+// Host is implemented by the runtime and called BY a plugin instance. A
+// plugin holds no other inbound path to the runtime — no runtime datastore,
+// no other plugin, no runtime internals ([05 §3.5] "Plugins never access
+// runtime internals, runtime databases, or other plugins").
+service HostService {
+  // ResolveCapability finds a capability by requirement, scoped by the
+  // ORIGINAL principal ([05 §3.5.1] "Scoped by the original principal — no
+  // confused-deputy escalation"; [04 §3.6.1] inter-plugin collaboration
+  // sequence). A plugin never learns another plugin's address or identity —
+  // the response carries an opaque binding, not a network location.
+  rpc ResolveCapability(ResolveCapabilityRequest) returns (ResolveCapabilityResponse);
+
+  // InvokeCapability invokes a previously resolved binding. Budget,
+  // deadline, depth, and audit apply to this call exactly as they do to the
+  // original invocation ([05 §3.5.1]).
+  rpc InvokeCapability(InvokeCapabilityRequest) returns (InvokeCapabilityResponse);
+
+  // PublishEvent emits a domain event, tenant-scoped and rate-limited
+  // ([05 §3.5.1]).
+  rpc PublishEvent(PublishEventRequest) returns (PublishEventResponse);
+
+  // Log emits a structured log record, merged into the runtime's trace
+  // ([05 §3.5.1], [23 §2]). Plugins never construct their own logger —
+  // structured telemetry is a host service, not an object a plugin holds
+  // ([05 §3.6] "Logger, tracer: As host services. Not as objects").
+  rpc Log(LogRequest) returns (LogResponse);
+
+  // RecordMetric emits a structured metric, merged into the runtime's
+  // observability pipeline ([05 §3.5.1]).
+  rpc RecordMetric(RecordMetricRequest) returns (RecordMetricResponse);
+
+  // GetConfiguration reads the CALLING plugin's own resolved configuration
+  // values — never another plugin's ([05 §3.5.1] "Only its own schema's
+  // values; never another plugin's").
+  rpc GetConfiguration(GetConfigurationRequest) returns (GetConfigurationResponse);
+}
+
+// ResolveCapabilityRequest names a requirement, never a concrete capability
+// ([05 §3.3.2] "NEVER an id").
+message ResolveCapabilityRequest {
+  // kind narrows which subsystem the requirement targets.
+  CapabilityKind kind = 1;
+  // semantic_intent is matched against candidate descriptors' semantics —
+  // opaque to the runtime, carried through to resolution.
+  string semantic_intent = 2;
+  // tags further narrow the candidate set.
+  repeated string tags = 3;
+  // required_side_effect constrains candidates, when set.
+  SideEffectClass required_side_effect = 4;
+  // context is the calling plugin's OWN narrowed context, re-supplied so
+  // the host can re-scope resolution by the ORIGINAL principal rather than
+  // trusting whatever the plugin asserts about itself.
+  NarrowedContext context = 5;
+}
+
+// CapabilityBinding is an OPAQUE handle to a resolved, authorized,
+// version-pinned capability ([05 §3.3.2] "ranked CapabilityBindings
+// (immutable, pinned)"). A plugin never learns what is behind a binding
+// beyond what this message exposes — never an address, a plugin name it
+// didn't itself provide, or an unpinned candidate.
+message CapabilityBinding {
+  // capability_id resolved.
+  string capability_id = 1;
+  // capability_version pinned at resolution time.
+  string capability_version = 2;
+  // binding_token is an opaque, host-issued handle InvokeCapability
+  // requires — never parsed or constructed by a plugin, only passed back
+  // verbatim.
+  bytes binding_token = 3;
+}
+
+message ResolveCapabilityResponse {
+  // bindings are ranked, authorized, and version-pinned
+  // ([05 §3.3.2] step 7).
+  repeated CapabilityBinding bindings = 1;
+}
+
+message InvokeCapabilityRequest {
+  // binding identifies exactly what to invoke — must be a binding this same
+  // plugin instance previously received from ResolveCapability.
+  CapabilityBinding binding = 1;
+  // arguments are opaque JSON, validated by the host against the target
+  // capability's input_schema before dispatch.
+  bytes arguments = 2;
+}
+
+message InvokeCapabilityResponse {
+  // result is opaque JSON, validated against output_schema by the host
+  // before it reaches the calling plugin.
+  bytes result = 1;
+}
+
+// LogLevel is the closed set a plugin may emit at.
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_INFO = 1;
+  LOG_LEVEL_ERROR = 2;
+}
+
+message LogRequest {
+  // level of this record.
+  LogLevel level = 1;
+  // event is a stable event name, not a formatted message — matching the
+  // platform's own structured-logging convention (obs.Logger.Info/Error
+  // take an event string plus fields, never an interpolated sentence).
+  string event = 2;
+  // fields are structured, zone-safe key/value pairs — identifiers, counts,
+  // and enums, never free-form content ([20 §7 Zone rules]).
+  map<string, string> fields = 3;
+}
+
+message LogResponse {}
+
+message RecordMetricRequest {
+  // name of the metric.
+  string name = 1;
+  // value observed.
+  double value = 2;
+  // labels are a bounded label set — no unbounded-cardinality values
+  // (tenant IDs, request IDs) may appear here, matching
+  // obs.Meter's own convention.
+  map<string, string> labels = 3;
+}
+
+message RecordMetricResponse {}
+
+message GetConfigurationRequest {
+  // schema_ref identifies which of the plugin's own declared configuration
+  // schemas to resolve values for, when a plugin declares more than one.
+  string schema_ref = 1;
+}
+
+message GetConfigurationResponse {
+  // values are opaque JSON, matching the plugin's own declared
+  // configuration schema. Never another plugin's values
+  // ([05 §3.5.1]).
+  bytes values = 1;
+}
+
+message PublishEventRequest {
+  // event_type is a stable, plugin-declared event name.
+  string event_type = 1;
+  // payload is opaque JSON, tenant-scoped by the host from the calling
+  // plugin's own narrowed context — a plugin cannot address another
+  // tenant's event stream.
+  bytes payload = 2;
+}
+
+message PublishEventResponse {}

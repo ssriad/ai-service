@@ -1,0 +1,120 @@
+# Calibration corpus — a document library.
+#
+# Deliberately a THIRD domain: neither CRM/Sales nor Healthcare/Clinical
+# Operations (SPIKE-01 §18.3). Its only purpose is to exercise the harness —
+# prompt rendering, the M7 guard, parsing, scoring — before any real domain
+# data is spent. Results from this corpus are DISCARDED and never reported.
+domain: library
+
+descriptors:
+  - id: library.retrieve_document@1.0.0
+    kind: tool
+    version: 1.0.0
+    action: retrieve
+    object: library.document
+    effects:
+      requires: []
+      produces: [library.document]
+    side_effect_class: read
+    idempotent: true
+    summary: Returns the full content and metadata of one document, given its catalogue identifier.
+    description: >
+      Fetches a single document by its exact catalogue identifier and returns the
+      current published version with full text and metadata. Fails if the identifier
+      does not exist or the document has been withdrawn. Does not search, and does
+      not return earlier versions.
+    disambiguation:
+      use_when:
+        - the exact catalogue identifier is already known
+        - the full text is needed, not a summary or a snippet
+      do_not_use_when:
+        - matching by title, author, or subject rather than identifier
+        - an earlier revision is required
+    examples:
+      - input: {document_id: "LIB-2024-0113"}
+        output: {title: "Annual Review", content: "...", published_at: "2024-03-02"}
+        note: fetching a known report by its catalogue number
+      - input: {document_id: "LIB-2019-0042"}
+        output: {title: "Retention Policy", content: "...", published_at: "2019-08-11"}
+        note: an older but still published document
+
+  - id: library.search_documents@1.0.0
+    kind: tool
+    version: 1.0.0
+    action: search
+    object: library.document
+    effects:
+      requires: []
+      produces: [library.document_match]
+    side_effect_class: read
+    idempotent: true
+    summary: Finds documents matching a query over titles, authors, and subjects, returning ranked matches with snippets.
+    description: >
+      Searches the catalogue and returns ranked matches, each with a short snippet
+      rather than full content. Returns an empty list when nothing matches; never
+      fails for a no-match query.
+    disambiguation:
+      use_when:
+        - the identifier is unknown and the document must be found by attributes
+        - several candidates are acceptable and will be narrowed later
+      do_not_use_when:
+        - the exact identifier is already known
+        - the full document text is required in the result
+    examples:
+      - input: {query: "retention policy", limit: 10}
+        output: {matches: [{title: "Retention Policy", snippet: "..."}]}
+        note: finding a document by subject when the number is unknown
+      - input: {query: "nonexistent topic"}
+        output: {matches: []}
+        note: a query matching nothing returns empty, not an error
+
+  - id: library.list_revisions@1.0.0
+    kind: tool
+    version: 1.0.0
+    action: list
+    object: library.revision
+    effects:
+      requires: [library.document]
+      produces: [library.revision]
+    side_effect_class: read
+    idempotent: true
+    summary: Lists all historical revisions of a document, newest first, without their content.
+    description: >
+      Returns the revision history for a document already identified, giving each
+      revision's number, author, and date but not its text. Fetching the text of a
+      particular revision is a separate operation.
+    disambiguation:
+      use_when:
+        - the history of changes is needed rather than current content
+      do_not_use_when:
+        - the current published version is what is wanted
+    examples:
+      - input: {document_id: "LIB-2024-0113"}
+        output: {revisions: [{number: 3, author: "R. Patel", date: "2024-03-02"}]}
+        note: seeing how often a document changed
+      - input: {document_id: "LIB-2019-0042"}
+        output: {revisions: [{number: 1, author: "J. Okafor", date: "2019-08-11"}]}
+        note: a document revised only once
+
+  - id: library.notify_subscribers@1.0.0
+    kind: tool
+    version: 1.0.0
+    action: notify
+    object: library.subscription
+    effects:
+      requires: [library.document]
+      produces: [library.notification]
+    side_effect_class: external_effect
+    idempotent: false
+    summary: Sends an announcement to everyone subscribed to a document's subject area.
+    description: >
+      Emails subscribers of the relevant subject area that a document has been
+      published or updated. Sends immediately and cannot be recalled. Does not
+      schedule; a delayed announcement is a different operation.
+    examples:
+      - input: {document_id: "LIB-2024-0113", message: "Updated"}
+        output: {recipients: 42, sent_at: "2024-03-02T10:00:00Z"}
+        note: announcing an update
+      - input: {document_id: "LIB-2019-0042", message: "Archived"}
+        output: {recipients: 7, sent_at: "2024-01-05T09:00:00Z"}
+        note: a small subject area

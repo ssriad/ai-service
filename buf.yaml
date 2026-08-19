@@ -1,0 +1,12 @@
+# buf module + governance config ([04], [20], [21], [25 §verification]).
+# buf embeds its own protobuf compiler, so no system protoc is required.
+# Layout per [21 §2]: api/proto/airuntime/v1/ is the single public package.
+version: v2
+modules:
+  - path: api/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

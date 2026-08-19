@@ -1,0 +1,289 @@
+// Package postgres is the RLS-backed implementation of the application ports
+// (L4, [03 §3.1], [A5]). It is the production store; the memory adapter mirrors
+// its contract for tests and the vertical slice.
+//
+// Tenant isolation is enforced by the database, not by hand-written predicates.
+// Every unit of work opens a transaction and binds app.tenant_id before any
+// statement, so RLS scopes every read and write. The app connects as
+// airuntime_app (no BYPASSRLS): a forgotten bind sees zero rows — fail closed.
+//
+// Execution-graph sequences are allocated by UPDATE ... RETURNING against the
+// run row (graph_seq) and the instance row (history_seq), in the same
+// transaction as the node insert ([A5 §4.3.1]). That serializes appends per run
+// and per instance without a global sequence.
+package postgres
+
+import (
+	"context"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/airuntime/platform/internal/app/ports"
+	convdom "github.com/airuntime/platform/internal/domain/conversation"
+	execdom "github.com/airuntime/platform/internal/domain/execution"
+	"github.com/airuntime/platform/internal/domain/shared"
+	perr "github.com/airuntime/platform/internal/platform/errors"
+	"github.com/airuntime/platform/internal/platform/execctx"
+	"github.com/airuntime/platform/internal/platform/ids"
+)
+
+// Store is a connection-pool-backed UnitOfWork and GraphReader.
+type Store struct {
+	pool      *pgxpool.Pool
+	observers []ports.GraphCommitObserver
+}
+
+// New wraps a pool. The pool must authenticate as airuntime_app. Optional
+// GraphCommitObservers are notified, after each commit, of the graph nodes it
+// appended — the post-commit emission point for live streaming ([16 §3.1.2]).
+func New(pool *pgxpool.Pool, observers ...ports.GraphCommitObserver) *Store {
+	return &Store{pool: pool, observers: observers}
+}
+
+// Do opens a transaction, binds the RLS tenant, and runs fn with a Tx whose
+// stores share that transaction. State, graph, and events commit atomically.
+// After a successful commit, appended nodes are handed to observers — strictly
+// post-commit, so no uncommitted node can ever be streamed ([16 I1]).
+func (s *Store) Do(ctx context.Context, ec *execctx.ExecutionContext, fn func(ports.Tx) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := bindTenant(ctx, tx, ec); err != nil {
+		return err
+	}
+	scope := &txScope{tx: tx, ec: ec}
+	if err := fn(scope); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return perr.New(perr.Unavailable, "TX_COMMIT_FAILED")
+	}
+	for _, o := range s.observers {
+		o.NodesCommitted(scope.appended)
+	}
+	return nil
+}
+
+// bindTenant sets app.tenant_id for the transaction via set_config, which is
+// parameterizable (SET LOCAL is not) and therefore injection-safe.
+func bindTenant(ctx context.Context, q pgx.Tx, ec *execctx.ExecutionContext) error {
+	if _, err := q.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, ec.Tenant().String()); err != nil {
+		return perr.New(perr.Internal, "TENANT_BIND_FAILED")
+	}
+	return nil
+}
+
+// --- GraphReader ---
+
+func (s *Store) History(ctx context.Context, ec *execctx.ExecutionContext, instanceID string) ([]execdom.Node, error) {
+	return s.readNodes(ctx, ec, `
+		SELECT id, run_id, graph_seq, workflow_instance_id, history_seq, replay_relevant,
+		       parent_node_id, node_type, stage, payload, occurred_at
+		FROM execution_graph_nodes
+		WHERE workflow_instance_id = $1 AND history_seq IS NOT NULL AND replay_relevant
+		ORDER BY history_seq ASC`, instanceID)
+}
+
+func (s *Store) RunNodes(ctx context.Context, ec *execctx.ExecutionContext, runID string) ([]execdom.Node, error) {
+	return s.readNodes(ctx, ec, `
+		SELECT id, run_id, graph_seq, workflow_instance_id, history_seq, replay_relevant,
+		       parent_node_id, node_type, stage, payload, occurred_at
+		FROM execution_graph_nodes
+		WHERE run_id = $1 AND graph_seq IS NOT NULL
+		ORDER BY graph_seq ASC`, runID)
+}
+
+func (s *Store) readNodes(ctx context.Context, ec *execctx.ExecutionContext, sql string, key string) ([]execdom.Node, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := bindTenant(ctx, tx, ec); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, sql, key)
+	if err != nil {
+		return nil, perr.New(perr.Unavailable, "GRAPH_READ_FAILED")
+	}
+	defer rows.Close()
+
+	var out []execdom.Node
+	for rows.Next() {
+		var (
+			n              execdom.Node
+			runID, wfID    *string
+			graphSeq, hist *int64
+			parent, stage  *string
+		)
+		if err := rows.Scan(&n.ID, &runID, &graphSeq, &wfID, &hist, &n.ReplayRelevant,
+			&parent, &n.Type, &stage, &n.Payload, &n.OccurredAt); err != nil {
+			return nil, perr.New(perr.Unavailable, "GRAPH_SCAN_FAILED")
+		}
+		n.TenantID = ec.Tenant().String()
+		n.RunID = deref(runID)
+		n.WorkflowInstanceID = deref(wfID)
+		n.ParentNodeID = deref(parent)
+		n.Stage = deref(stage)
+		n.GraphSeq = derefInt(graphSeq)
+		n.HistorySeq = derefInt(hist)
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// txScope implements Tx over one transaction.
+type txScope struct {
+	tx       pgx.Tx
+	ec       *execctx.ExecutionContext
+	appended []execdom.Node // nodes appended in this tx, for post-commit emission
+}
+
+func (t *txScope) Conversations() ports.ConversationStore { return t }
+func (t *txScope) Runs() ports.RunStore                   { return t }
+func (t *txScope) Graph() ports.GraphAppender             { return t }
+func (t *txScope) Events() ports.EventSink                { return t }
+
+// ConversationStore.
+func (t *txScope) Save(ctx context.Context, ec *execctx.ExecutionContext, c *convdom.Conversation) error {
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO conversations (id, tenant_id, subject, state, turn_count)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET
+			subject = EXCLUDED.subject, state = EXCLUDED.state,
+			turn_count = EXCLUDED.turn_count, updated_at = now()`,
+		c.ID, c.TenantID.String(), c.Subject, string(c.State), c.TurnCount)
+	if err != nil {
+		return perr.New(perr.Unavailable, "CONVERSATION_WRITE_FAILED")
+	}
+	return nil
+}
+
+func (t *txScope) Get(ctx context.Context, ec *execctx.ExecutionContext, id string) (*convdom.Conversation, error) {
+	var (
+		tenant, subject, state string
+		turns                  int
+	)
+	err := t.tx.QueryRow(ctx,
+		`SELECT tenant_id, subject, state, turn_count FROM conversations WHERE id = $1`, id).
+		Scan(&tenant, &subject, &state, &turns)
+	if err == pgx.ErrNoRows {
+		return nil, perr.New(perr.NotFound, "CONVERSATION_NOT_FOUND", perr.T("id", id))
+	}
+	if err != nil {
+		return nil, perr.New(perr.Unavailable, "CONVERSATION_READ_FAILED")
+	}
+	return &convdom.Conversation{
+		ID: id, TenantID: shared.TenantID(tenant),
+		Subject: subject, State: convdom.State(state), TurnCount: turns,
+	}, nil
+}
+
+// RunStore.
+func (t *txScope) OpenInstance(ctx context.Context, ec *execctx.ExecutionContext, instanceID string) error {
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO workflow_instances (id, tenant_id, state, last_history_seq)
+		VALUES ($1, $2, 'running', 0)
+		ON CONFLICT (id) DO NOTHING`, instanceID, ec.Tenant().String())
+	if err != nil {
+		return perr.New(perr.Unavailable, "INSTANCE_OPEN_FAILED")
+	}
+	return nil
+}
+
+func (t *txScope) OpenRun(ctx context.Context, ec *execctx.ExecutionContext, run ports.RunRecord) error {
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO runs (id, tenant_id, correlation_id, mode, state, workflow_instance_id, last_graph_seq)
+		VALUES ($1, $2, $3, $4, 'running', $5, 0)`,
+		run.ID, ec.Tenant().String(), run.CorrelationID, run.Mode, nullify(run.WorkflowInstanceID))
+	if err != nil {
+		return perr.New(perr.Unavailable, "RUN_OPEN_FAILED")
+	}
+	return nil
+}
+
+// GraphAppender: allocate sequences then insert, all in this transaction.
+func (t *txScope) Append(ctx context.Context, ec *execctx.ExecutionContext, n ports.AppendNode) (execdom.Node, error) {
+	var graphSeq int64
+	if err := t.tx.QueryRow(ctx,
+		`UPDATE runs SET last_graph_seq = last_graph_seq + 1 WHERE id = $1 RETURNING last_graph_seq`,
+		n.RunID).Scan(&graphSeq); err != nil {
+		return execdom.Node{}, perr.New(perr.Unavailable, "GRAPH_SEQ_ALLOC_FAILED")
+	}
+
+	var histSeq *int64
+	if n.ReplayRelevant && n.WorkflowInstanceID != "" {
+		var h int64
+		if err := t.tx.QueryRow(ctx,
+			`UPDATE workflow_instances SET last_history_seq = last_history_seq + 1 WHERE id = $1 RETURNING last_history_seq`,
+			n.WorkflowInstanceID).Scan(&h); err != nil {
+			return execdom.Node{}, perr.New(perr.Unavailable, "HISTORY_SEQ_ALLOC_FAILED")
+		}
+		histSeq = &h
+	}
+
+	node := execdom.Node{
+		ID:                 ids.New("egn"),
+		TenantID:           ec.Tenant().String(),
+		RunID:              n.RunID,
+		GraphSeq:           graphSeq,
+		WorkflowInstanceID: n.WorkflowInstanceID,
+		HistorySeq:         derefInt(histSeq),
+		ReplayRelevant:     n.ReplayRelevant,
+		ParentNodeID:       n.ParentNodeID,
+		Type:               n.Type,
+		Stage:              n.Stage,
+		Payload:            n.Payload,
+		OccurredAt:         ec.Clock().Now(),
+	}
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO execution_graph_nodes
+			(id, tenant_id, run_id, graph_seq, workflow_instance_id, history_seq,
+			 replay_relevant, parent_node_id, node_type, stage, payload, occurred_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		node.ID, node.TenantID, node.RunID, node.GraphSeq, nullify(node.WorkflowInstanceID),
+		histSeq, node.ReplayRelevant, nullify(node.ParentNodeID), string(node.Type),
+		nullify(node.Stage), node.Payload, node.OccurredAt)
+	if err != nil {
+		return execdom.Node{}, perr.New(perr.Unavailable, "GRAPH_NODE_WRITE_FAILED")
+	}
+	t.appended = append(t.appended, node)
+	return node, nil
+}
+
+// EventSink.
+func (t *txScope) Enqueue(ctx context.Context, ec *execctx.ExecutionContext, ev ports.Event) error {
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO outbox_events (id, tenant_id, type, correlation, payload)
+		VALUES ($1, $2, $3, $4, $5)`,
+		ev.ID, ec.Tenant().String(), ev.Type, ev.Correlation, ev.Payload)
+	if err != nil {
+		return perr.New(perr.Unavailable, "OUTBOX_WRITE_FAILED")
+	}
+	return nil
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func derefInt(i *int64) int64 {
+	if i == nil {
+		return 0
+	}
+	return *i
+}
+
+func nullify(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}

@@ -1,0 +1,217 @@
+// RunService is the primary execution surface ([20 §3]), a PUBLIC T1 service.
+// This increment defines StartRun, StreamRun, and GetRun; CancelRun and
+// ResolveApproval are specified in the catalogue and added additively in their
+// own increments.
+//
+// StreamRun is server-streaming ([20 §5]). The stream is a PROJECTION of the
+// authoritative Execution Graph ([16 §3.1.2], [ADR-0021]): every event derives
+// from a committed graph node; the transport never creates or transforms events
+// independently of the graph. Identity and authorization travel in metadata
+// ([18 §3.4], [20 §9]).
+syntax = "proto3";
+
+package airuntime.v1;
+
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/v1;airuntimev1";
+
+service RunService {
+  // StartRun begins a run from a Direct-strategy requirement ([08 §3.7] "no
+  // decomposition, a single step") — the narrower entry point this increment
+  // implements against internal/app/orchestrator.Service, which runs the
+  // Stage Runner's minimal real pipeline (Planning -> Capability Resolution
+  // -> Tool Execution -> Persistence, [06 §3.4]). It serves the synchronous
+  // unary case ([04 §3.9] "Q3: does the consumer need incremental output? ->
+  // No -> Synchronous unary"); the held-stream chat path and durable/async
+  // workflow modes this RPC is SPECIFIED to also serve ([04 §3.9], [06
+  // §3.8]) are not yet implemented and are added additively, without a
+  // breaking change to this message shape, once the full reference pipeline
+  // exists to serve them.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+
+  // StreamRun server-streams a run's events in total order by graph_seq. It
+  // resumes, never restarts: from_sequence is the last sequence the client
+  // processed ([16 §3.6], [20 §5]). Delivery unifies catch-up (already
+  // committed) and live (post-commit) behind one projection.
+  rpc StreamRun(StreamRunRequest) returns (stream StreamRunResponse);
+
+  // GetRun returns a point-in-time snapshot of a run: its current lifecycle
+  // state and terminal outcome, DERIVED by folding the authoritative Execution
+  // Graph ([ADR-0021], [06 §3.7]) — never a separately persisted record. It is
+  // the recovery path a client takes when a stream resume falls past the
+  // retained window ([16 §3.11], [20 §15]): the progressive view is gone but
+  // the outcome and detail are not. A read: no idempotency key ([20 §4.1]).
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+}
+
+// CapabilityKind mirrors internal/domain/capability.Kind's closed set on the
+// PUBLIC surface — a SEPARATE enum from airuntime.plugin.v1.CapabilityKind,
+// never imported from it: airuntime.v1 and airuntime.plugin.v1 are sibling
+// packages under the classification boundary ([21 §6.2]), neither importing
+// the other, the same discipline the plugin proto's own increment
+// established. UNSPECIFIED is the proto3 zero value and is never emitted.
+enum CapabilityKind {
+  CAPABILITY_KIND_UNSPECIFIED = 0;
+  CAPABILITY_KIND_TOOL = 1;
+  CAPABILITY_KIND_KNOWLEDGE_SOURCE = 2;
+  CAPABILITY_KIND_PROMPT = 3;
+  CAPABILITY_KIND_AGENT = 4;
+  CAPABILITY_KIND_EVENT_HANDLER = 5;
+  CAPABILITY_KIND_MEMORY_PROVIDER = 6;
+  CAPABILITY_KIND_POLICY = 7;
+  CAPABILITY_KIND_WORKFLOW_NODE = 8;
+  CAPABILITY_KIND_VALIDATOR = 9;
+}
+
+// SideEffectClass mirrors internal/domain/capability.SideEffectClass's
+// closed set — see CapabilityKind's own comment on why this is a separate
+// enum from the plugin package's identical-looking one.
+enum SideEffectClass {
+  SIDE_EFFECT_CLASS_UNSPECIFIED = 0;
+  SIDE_EFFECT_CLASS_READ = 1;
+  SIDE_EFFECT_CLASS_WRITE = 2;
+  SIDE_EFFECT_CLASS_DESTRUCTIVE = 3;
+  SIDE_EFFECT_CLASS_EXTERNAL_EFFECT = 4;
+}
+
+message StartRunRequest {
+  // intent is the normalized, natural-language description of what this run
+  // should accomplish ([08 §3.3] Goal level) — opaque to the platform.
+  string intent = 1;
+  // requirement_kind names the ONE capability requirement Direct planning
+  // produces for this run ([08 §3.7]).
+  CapabilityKind requirement_kind = 2;
+  // requirement_semantic_intent and requirement_tags are opaque, matched
+  // against capability descriptors by resolution ([05 §3.3.2]) — never
+  // parsed or branched on by the platform.
+  string requirement_semantic_intent = 3;
+  repeated string requirement_tags = 4;
+  // required_side_effect constrains the requirement, when set.
+  SideEffectClass required_side_effect = 5;
+  // arguments are opaque JSON for the resolved capability's invocation —
+  // this minimal pipeline has no Prompt Construction stage to derive them
+  // from a model call, so the caller supplies them directly.
+  bytes arguments = 6;
+  int64 budget_tokens = 7;
+  int64 budget_cost_micros = 8;
+  // idempotency_key is required on this Start RPC ([20 §4.1]) — a Create-
+  // shaped mutation. Presence is enforced by the validation interceptor;
+  // a missing key is Invalid, never silent best-effort.
+  string idempotency_key = 9;
+}
+
+message StartRunResponse {
+  string run_id = 1;
+  bool success = 2;
+  // result is the resolved capability's opaque output payload, when
+  // success is true.
+  bytes result = 3;
+  // failure_category is the tool-level structured failure ([09 §3.11]),
+  // when success is false and rejection_reason is empty.
+  string failure_category = 4;
+  // rejection_reason is set when the run aborted BEFORE Tool Execution —
+  // e.g. no capability satisfied the requirement — distinct from
+  // failure_category, which is a tool-level outcome. At most one of the
+  // two is ever set.
+  string rejection_reason = 5;
+}
+
+message StreamRunRequest {
+  // run_id identifies the run to stream.
+  string run_id = 1;
+  // from_sequence is the resume point — the last graph_seq the client processed.
+  // Zero streams from the beginning. The server emits events with a strictly
+  // greater sequence, with no duplication and no gap at the catch-up/live seam.
+  int64 from_sequence = 2;
+}
+
+// StreamRunResponse wraps one streamed event. The wrapper (rather than a bare
+// RunEvent) follows the buf STANDARD response-naming rule and leaves room for
+// additive stream-control fields without altering RunEvent.
+message StreamRunResponse {
+  RunEvent event = 1;
+}
+
+// RunEventType is the streamed subset of the event taxonomy ([16 §3.2]).
+// UNSPECIFIED is the proto3 zero value and is never emitted. Clients MUST
+// tolerate unknown values so T2 types can be added additively ([16 §3.2, §3.13]).
+enum RunEventType {
+  RUN_EVENT_TYPE_UNSPECIFIED = 0;
+  RUN_EVENT_TYPE_RUN_STARTED = 1;
+  RUN_EVENT_TYPE_RUN_COMPLETED = 2;
+  RUN_EVENT_TYPE_RUN_FAILED = 3;
+  RUN_EVENT_TYPE_STAGE_COMPLETED = 4;
+  RUN_EVENT_TYPE_CONTENT_COMPLETE = 5;
+  RUN_EVENT_TYPE_TOOL_SELECTED = 6;
+  RUN_EVENT_TYPE_TOOL_COMPLETED = 7;
+  RUN_EVENT_TYPE_APPROVAL_REQUESTED = 8;
+  RUN_EVENT_TYPE_ERROR = 9;
+}
+
+message RunEvent {
+  // run_id the event belongs to.
+  string run_id = 1;
+  // sequence is the real graph_seq ([16 §3.3]). It is NEVER renumbered; a
+  // filtered/projected view legitimately contains gaps ([16 §3.4.2]).
+  int64 sequence = 2;
+  // type is the streamed event type.
+  RunEventType type = 3;
+  // stage is the pipeline stage the node belongs to, when applicable.
+  string stage = 4;
+  // occurred_at is when the underlying node was recorded.
+  google.protobuf.Timestamp occurred_at = 5;
+}
+
+message GetRunRequest {
+  // run_id identifies the run to snapshot.
+  string run_id = 1;
+  // field_mask optionally limits the Run fields the response populates ([20 §4]
+  // field masks on Get). Unset returns the full Run.
+  optional google.protobuf.FieldMask field_mask = 2;
+}
+
+message GetRunResponse {
+  Run run = 1;
+}
+
+// RunState is the lifecycle state of a run ([02 §3.4.1]). It is DERIVED from the
+// Execution Graph, never stored as an independent record. UNSPECIFIED is the
+// proto3 zero value and is never emitted for a run that exists. Clients MUST
+// tolerate unknown values so the richer terminal states this enum reserves
+// (Denied, BudgetExhausted, DegradedComplete, Cancelled) can be reported
+// additively once the orchestration that produces them lands — a snapshot
+// derived from today's committed nodes reports only the states those nodes can
+// establish (Pending/Running/Succeeded/Failed).
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_PENDING = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_SUCCEEDED = 3;
+  RUN_STATE_FAILED = 4;
+  RUN_STATE_DEGRADED_COMPLETE = 5;
+  RUN_STATE_DENIED = 6;
+  RUN_STATE_CANCELLED = 7;
+  RUN_STATE_BUDGET_EXHAUSTED = 8;
+}
+
+// Run is a derived, point-in-time view of a run's state ([02 §3.4.1]). It is not
+// an aggregate and is never persisted independently — folding the same graph
+// again reconstructs an identical Run ([ADR-0021], [ADR-0000 P9]).
+message Run {
+  // run_id identifies the run.
+  string run_id = 1;
+  // state is the derived lifecycle state.
+  RunState state = 2;
+  // terminal is true once an Outcome node has been folded; a terminal run never
+  // regresses to an earlier state.
+  bool terminal = 3;
+  // last_sequence is the highest graph_seq folded into this snapshot ([16 §3.3]).
+  int64 last_sequence = 4;
+  // outcome_reason is the terminal outcome's reason, when a terminal Outcome
+  // node carries one. Empty for a non-terminal run.
+  string outcome_reason = 5;
+  // occurred_at is when the most recent folded node was recorded.
+  google.protobuf.Timestamp occurred_at = 6;
+}

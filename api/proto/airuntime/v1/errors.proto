@@ -1,0 +1,63 @@
+// The platform error wire contract ([20 §6], [A7], [ADR-0037]).
+//
+// There is no free-text message field — `status.message` is empty and every
+// error is carried as a single ErrorDetail: an enumerated class and code, plus
+// typed attributes filtered to public and tenant disclosure only. Content
+// cannot leak because there is nowhere to interpolate it.
+syntax = "proto3";
+
+package airuntime.v1;
+
+import "google/protobuf/duration.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/v1;airuntimev1";
+
+// ErrorClass is the closed error taxonomy ([A7 §3.2]). UNSPECIFIED is the
+// required proto3 zero value and is never emitted.
+enum ErrorClass {
+  ERROR_CLASS_UNSPECIFIED = 0;
+  ERROR_CLASS_INVALID = 1;
+  ERROR_CLASS_NOT_FOUND = 2;
+  ERROR_CLASS_CONFLICT = 3;
+  ERROR_CLASS_FAILED_PRECONDITION = 4;
+  ERROR_CLASS_UNAUTHENTICATED = 5;
+  ERROR_CLASS_DENIED = 6;
+  ERROR_CLASS_RESOURCE_EXHAUSTED = 7;
+  ERROR_CLASS_DEADLINE_EXCEEDED = 8;
+  ERROR_CLASS_CANCELLED = 9;
+  ERROR_CLASS_UNAVAILABLE = 10;
+  ERROR_CLASS_OVERLOADED = 11;
+  ERROR_CLASS_UNIMPLEMENTED = 12;
+  ERROR_CLASS_UNKNOWN_EFFECT = 13;
+  ERROR_CLASS_INTERNAL = 14;
+  ERROR_CLASS_DATA_LOSS = 15;
+}
+
+// FieldViolation reports one field-level validation failure ([20 §6]).
+message FieldViolation {
+  // field is the request field path that failed.
+  string field = 1;
+  // code is the enumerated violation reason, never prose.
+  string code = 2;
+}
+
+// ErrorDetail is the single detail attached to every non-OK response ([20 §6]).
+message ErrorDetail {
+  // class is the coarse taxonomy driving retryability and handling.
+  ErrorClass class = 1;
+  // code is a stable enumerated reason (e.g. "SCOPE_REQUIRED"), never prose.
+  string code = 2;
+  // attributes carry public- and tenant-disclosure key/values only; internal
+  // and restricted attributes are filtered out at the boundary.
+  map<string, string> attributes = 3;
+  // retry_after is the advised wait before retrying, when applicable.
+  google.protobuf.Duration retry_after = 4;
+  // run_id correlates the error to a run, when one exists.
+  string run_id = 5;
+  // trace_id correlates the error to a trace.
+  string trace_id = 6;
+  // retryable is explicit; clients never infer it from the code ([20 §6]).
+  bool retryable = 7;
+  // field_violations enumerate validation failures for an Invalid error.
+  repeated FieldViolation field_violations = 8;
+}
