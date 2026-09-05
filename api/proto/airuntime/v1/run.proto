@@ -79,20 +79,26 @@ enum SideEffectClass {
 message StartRunRequest {
   // intent is the normalized, natural-language description of what this run
   // should accomplish ([08 §3.3] Goal level) — opaque to the platform.
+  // Used by the DIRECT-DISPATCH mode (requirement_kind set); ignored by the
+  // model-driven mode (prompt set) below.
   string intent = 1;
   // requirement_kind names the ONE capability requirement Direct planning
-  // produces for this run ([08 §3.7]).
+  // produces for this run ([08 §3.7]). Setting this selects DIRECT-DISPATCH
+  // mode — mutually exclusive with prompt (field 10) below; exactly one of
+  // the two modes must be selected.
   CapabilityKind requirement_kind = 2;
   // requirement_semantic_intent and requirement_tags are opaque, matched
   // against capability descriptors by resolution ([05 §3.3.2]) — never
-  // parsed or branched on by the platform.
+  // parsed or branched on by the platform. Direct-dispatch mode only.
   string requirement_semantic_intent = 3;
   repeated string requirement_tags = 4;
-  // required_side_effect constrains the requirement, when set.
+  // required_side_effect constrains the requirement, when set. Direct-
+  // dispatch mode only.
   SideEffectClass required_side_effect = 5;
   // arguments are opaque JSON for the resolved capability's invocation —
   // this minimal pipeline has no Prompt Construction stage to derive them
-  // from a model call, so the caller supplies them directly.
+  // from a model call, so the caller supplies them directly. Direct-
+  // dispatch mode only.
   bytes arguments = 6;
   int64 budget_tokens = 7;
   int64 budget_cost_micros = 8;
@@ -100,22 +106,46 @@ message StartRunRequest {
   // shaped mutation. Presence is enforced by the validation interceptor;
   // a missing key is Invalid, never silent best-effort.
   string idempotency_key = 9;
+
+  // prompt is the user's message. Setting this selects MODEL-DRIVEN mode
+  // ([06 §3.4.1]'s bounded tool-calling loop) — mutually exclusive with
+  // requirement_kind (field 2) above; exactly one of the two modes must be
+  // selected. The model decides whether, and which, of the capabilities
+  // named by available_capability_kinds to invoke — possibly none, for a
+  // plain conversational answer.
+  string prompt = 10;
+  // available_capability_kinds names which of the nine capability kinds
+  // ([05 §3.1]) are exposed to the model as candidate tools. Model-driven
+  // mode only; required when prompt is set.
+  repeated CapabilityKind available_capability_kinds = 11;
 }
 
 message StartRunResponse {
   string run_id = 1;
   bool success = 2;
   // result is the resolved capability's opaque output payload, when
-  // success is true.
+  // success is true (direct-dispatch mode).
   bytes result = 3;
   // failure_category is the tool-level structured failure ([09 §3.11]),
-  // when success is false and rejection_reason is empty.
+  // when success is false and rejection_reason is empty. Direct-dispatch
+  // mode only.
   string failure_category = 4;
   // rejection_reason is set when the run aborted BEFORE Tool Execution —
   // e.g. no capability satisfied the requirement — distinct from
   // failure_category, which is a tool-level outcome. At most one of the
   // two is ever set.
   string rejection_reason = 5;
+
+  // final_text is the model's final, non-tool-call response content, when
+  // success is true (model-driven mode).
+  string final_text = 6;
+  // budget_exhausted is a terminal state DISTINCT from a failure —
+  // "nothing went wrong, a bound was reached" ([02 §3.4.1]). Model-driven
+  // mode only; mutually exclusive with success.
+  bool budget_exhausted = 7;
+  // iterations is how many LLM Execution calls the loop actually made.
+  // Model-driven mode only.
+  int32 iterations = 8;
 }
 
 message StreamRunRequest {

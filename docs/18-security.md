@@ -193,6 +193,8 @@ flowchart TB
 
 **Layers 4 and 6 are highlighted because they are the two doing the most work** (§3.8), and because they are independent: 4 prevents the model from ever considering an unauthorized action; 6 catches anything that reached invocation anyway.
 
+**Layer 1's "claim signature" half is real** ([ADR-0045]): signature, issuer, audience, and expiry are verified against a deployment-configured key. Layer 1's "caller identity" half (mTLS or service JWT authenticating the consuming application itself, [§3.3]) and Layer 2 (the grant ceiling, pending `ConfigurationProvider`, §3.4.3) remain unbuilt — named gaps, not silently weakened controls.
+
 ### 3.7 AI-specific threats
 
 Generic mitigations, no domain-specific policy ([ADR-0000 P1]). **Residual risk is stated for every one**, because a threat catalogue that claims complete mitigation is worse than none — it produces false confidence.
@@ -398,16 +400,13 @@ These cannot be forgotten, because the alternative is not expressible.
 | ~~**Errors not carrying content**~~ | — | — | ✅ **CLOSED — now structural.** [A7 §3.1] / [ADR-0037]: the error type has no free-text message field, so there is nowhere to interpolate content. Leakage is a compile-time impossibility |
 | **Redaction pattern coverage** | The tenant configuring the right patterns | PII-detection rate; sampling | **Not fully closable** — the platform cannot know what a tenant considers sensitive. Ship a strong default set and report coverage |
 | ~~**Plugin egress allowlists**~~ | — | — | ✅ **CLOSED — now structural.** [A8 §9.1]: the allowlist is **derived** from manifest declarations and rendered for both the production NetworkPolicy and the local egress proxy. Undeclared egress is rejected at admission, and a negative conformance test asserts denial in both environments |
-| **Audit call-site completeness** | Every security-relevant path calling the writer | Audit-completeness tests | Emit audit from **middleware** rather than call sites — the same move that made telemetry structural ([06 §3.9]). **Recommended** |
+| **Audit call-site completeness** | Every security-relevant path calling the writer | Audit-completeness tests | ✅ **CLOSED — now structural.** [ADR-0043], [A5 §4.8]/[§4.8b]: audit writes go through `ports.Tx.Audit()` (tenant-bound) or `ports.PlatformAuditWriter` (tenant-less — admission, pre-tenant-resolution denials), wired into the gRPC interceptor stack's denial path and the app-layer capability-resolution/invocation/admission call sites, mirroring the move that made telemetry structural ([06 §3.9]) |
 | **Validator configuration** | The tenant enabling output validators | Validation-failure rate; absence detection | A non-removable platform baseline validator set, tenant validators additive |
 | **Plugin author's argument schema tightness** | The plugin author constraining inputs | Conformance review; side-effect class review | **Not closable** — the platform cannot know what a safe value is in the plugin's domain |
 | **Consumer claim-assertion correctness** | The consuming application asserting truthfully | Ceiling checks; anomaly detection ([01 §3.9.3]) | **Not closable under [ADR-0013]** — an accepted, documented limit |
 | **Golden-set maintenance** | The consumer keeping evaluation sets current | Staleness detection ([12 Q2]) | Not closable; surface staleness prominently |
 
-**One of these is now closed** — errors, by [ADR-0037]. **Two more should be closed before P1**, and I would prioritize them over new features — and under generated implementation they are review-capacity investments as much as security ones ([ARCHITECTURE-REVIEW §7.1a]):
-
-1. **Audit from middleware** rather than call sites. It is the same structural move that made telemetry unforgettable, it is cheap, and audit completeness is a claim the platform makes to security reviewers.
-2. **Derived egress allowlists.** A plugin already declares its dependencies in its manifest ([05 §3.2.1]); deriving the NetworkPolicy from that declaration and rejecting undeclared egress at admission turns an operator-authored list into a validated one.
+**Three of these are now closed** — errors, by [ADR-0037]; derived egress allowlists, by [A8 §9.1]; audit call-site completeness, by [ADR-0043]. None remain in the "should be closed before P1" state as of this revision.
 
 **Four are not closable**, and saying so is the point: consumer claim correctness, tenant pattern coverage, plugin schema tightness, and golden-set maintenance all depend on parties outside the platform. The architecture's job is to **bound their blast radius and make their failure visible**, which it does — not to pretend they are solved.
 
@@ -578,15 +577,15 @@ Stated together, because a threat model whose limits are scattered is a threat m
 
 | # | Question | Impact if wrong | Owner | Resolved in |
 |---|---|---|---|---|
-| Q1 | Should content hashes be **tenant-salted**? (inherited [23 Q5]) | Unsalted hashes let a Zone-2 holder correlate identical prompts across tenants | Platform | **Before P1 — cheap now, awkward later** |
-| Q2 | Should audit emission move to middleware before P1? (§3.13.2) | Call-site audit means completeness depends on discipline — a claim we make to reviewers | Platform | **Before P1 — recommended** |
+| ~~Q1~~ | ~~Should content hashes be **tenant-salted**?~~ (inherited [23 Q5]) | — | ✅ **Resolved 2026-08-21 — yes.** `internal/platform/contenthash.Digest` is HMAC-SHA256 keyed by a tenant-id-derived salt; two tenants hashing byte-identical content get different digests. Salt is derived from `TenantID` itself, not an externally-issued secret — the runtime owns no tenant secret store ([01 §3.12.3], [ADR-0000 P19]) and `ConfigurationProvider` (the future issuance path) is not yet built. No call site wired yet: the two specified consumers ([06 §3.7.1] Generation-node prompt hash for replay, [09 §3.9.1] `arguments_digest` for approvals) are both unbuilt features |
+| ~~Q2~~ | ~~Should audit emission move to middleware before P1?~~ (§3.13.2) | — | ✅ **Resolved 2026-08-21 — yes.** [ADR-0043] / [A5 §4.8]/[§4.8b]: audit writes are wired through `ports.Tx.Audit()` / `ports.PlatformAuditWriter` at the interceptor and app-layer call sites, not left to per-call-site discipline |
 | ~~Q3~~ | ~~Should plugin egress allowlists be derived from manifest declarations?~~ | — | ✅ **Resolved 2026-07-23 — yes.** [A8 §9.1] makes the derived artifact drive both enforcers, so it cannot rot: local development does not function without it |
 | Q4 | Is the [12 §3.10.2] ACL staleness window acceptable, and for which classifications? (inherited [12 Q1]) | The clearest confidentiality exposure in the platform | Platform + consumers | **Before P2** |
 | Q5 | What Zone 3 retention applies when a tenant opts in? (inherited [23 Q4]) | Debuggability versus breach exposure | Platform + consumers | Before P2 |
 | Q6 | Should the platform ship a default PII pattern set, given it cannot know what a tenant considers sensitive? | No default means most tenants have none; a default may create false confidence | Platform | Before P2 |
 | Q7 | Do we need a formal external security review before GA, and at which phase? | Self-assessment has known blind spots | Product owner | Before P5 |
 
-**Two of the three named disciplinary controls are now closed**: errors by [ADR-0037], egress by [A8 §9.1]. **Q2 — audit from middleware — remains**, and is the last cheap conversion available. Under generated implementation these are review-capacity investments as much as security ones ([ARCHITECTURE-REVIEW §7.1a]).
+**All three named disciplinary controls are now closed**: errors by [ADR-0037], egress by [A8 §9.1], audit-from-middleware by [ADR-0043]. Under generated implementation these were review-capacity investments as much as security ones ([ARCHITECTURE-REVIEW §7.1a]).
 
 ---
 

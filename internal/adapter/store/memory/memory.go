@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/airuntime/platform/internal/app/ports"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/conversation"
 	"github.com/airuntime/platform/internal/domain/execution"
 	perr "github.com/airuntime/platform/internal/platform/errors"
@@ -38,6 +39,7 @@ type Store struct {
 	instHistSeq   map[string]int64 // instance_id -> last history_seq
 	outbox        []*outboxRow
 	outboxSeq     int64
+	auditRecords  []audit.Record
 	observers     []ports.GraphCommitObserver
 }
 
@@ -155,6 +157,16 @@ func (s *Store) Events() []ports.Event {
 	return out
 }
 
+// AuditRecords returns a copy of the committed tenant-bound audit records,
+// for tests to assert completeness on.
+func (s *Store) AuditRecords() []audit.Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]audit.Record, len(s.auditRecords))
+	copy(out, s.auditRecords)
+	return out
+}
+
 // txn is the per-transaction scope. It stages writes and promotes them on
 // commit, so an aborted fn leaves the store untouched.
 type txn struct {
@@ -164,6 +176,7 @@ type txn struct {
 	stagedConvs  map[convKey]conversation.Conversation
 	stagedNodes  []execution.Node
 	stagedEvents []ports.Event
+	stagedAudit  []audit.Record
 	// local sequence allocation, seeded from committed state at first use.
 	graphSeq map[string]int64
 	histSeq  map[string]int64
@@ -185,6 +198,7 @@ func (t *txn) commit() {
 		s.outboxSeq++
 		s.outbox = append(s.outbox, &outboxRow{rec: ev, seq: s.outboxSeq})
 	}
+	s.auditRecords = append(s.auditRecords, t.stagedAudit...)
 }
 
 // Tx accessors.
@@ -192,6 +206,7 @@ func (t *txn) Conversations() ports.ConversationStore { return t }
 func (t *txn) Runs() ports.RunStore                   { return t }
 func (t *txn) Graph() ports.GraphAppender             { return t }
 func (t *txn) Events() ports.EventSink                { return t }
+func (t *txn) Audit() ports.AuditWriter               { return t }
 
 // ConversationStore.
 func (t *txn) Save(ctx context.Context, ec *execctx.ExecutionContext, c *conversation.Conversation) error {
@@ -283,5 +298,15 @@ func (t *txn) nextHist(instID string) int64 {
 func (t *txn) Enqueue(ctx context.Context, ec *execctx.ExecutionContext, ev ports.Event) error {
 	ev.TenantID = ec.Tenant().String()
 	t.stagedEvents = append(t.stagedEvents, ev)
+	return nil
+}
+
+// AuditWriter.
+func (t *txn) Record(ctx context.Context, ec *execctx.ExecutionContext, r audit.Record) error {
+	if ec.Tenant().String() != t.tenant {
+		return perr.New(perr.Internal, "TENANT_MISMATCH")
+	}
+	r.TenantID = t.tenant
+	t.stagedAudit = append(t.stagedAudit, r)
 	return nil
 }

@@ -97,15 +97,26 @@ type DiscoveredPlugin struct {
 }
 
 // Provenance is [05 §3.12.2]'s signature/publisher/SBOM/attestation
-// record. SignatureVerified is the ONLY field the Lifecycle Manager acts
-// on today (T1 admission gates on it); the rest are carried through and
+// record. ManifestDigest, Signature, and PublisherIdentity are the ONLY
+// fields a real SignatureVerifier acts on today ([ADR-0044]: key-based
+// verification, Ed25519); SBOM/build-attestation are carried through and
 // recorded for audit but not yet enforced — SBOM scanning and
 // build-provenance policy are marketplace/T4-T5 concerns ([05 §3.13]) this
-// increment does not implement. See SignatureVerifier's own doc comment
-// for why signature verification itself is a named extension point rather
-// than a real Sigstore/cosign integration.
+// increment does not implement.
 type Provenance struct {
-	SignatureVerified bool
+	// ManifestDigest is SHA-256 over the manifest's canonical encoding —
+	// what Signature actually covers ([05 §3.12.2] "manifest hash covered
+	// by the signature"). The PluginSource computes it from the manifest
+	// bytes it fetched, before this struct is constructed.
+	ManifestDigest []byte
+	// Signature is the raw Ed25519 signature over ManifestDigest
+	// ([ADR-0044] D1). Empty means unsigned — SignatureVerifier MUST
+	// reject, never treat absence as an implicit pass.
+	Signature []byte
+	// PublisherIdentity names the signer. Checked against the deployment's
+	// trust policy ([05 §3.12.2] "trust policy per deployment") — never
+	// trusted merely because it is present; the signature must verify
+	// against a key the operator has configured for this identity.
 	PublisherIdentity string
 	SBOMReference     string
 	BuildAttestation  string

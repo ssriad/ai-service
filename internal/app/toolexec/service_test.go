@@ -128,8 +128,29 @@ func registryWith(t *testing.T, tools ...tool.Tool) toolreg.Registry {
 	return reg
 }
 
-func generousReq(capID capability.ID) InvokeRequest {
-	return InvokeRequest{CapabilityID: capID, Arguments: []byte(`{}`), RemainingCostMicros: 1_000_000, RemainingDeadlineMs: 60_000}
+// testDescriptor builds a minimal valid capability.Descriptor for capID —
+// RequiredScopes left empty so the policy gate's Authorization stage always
+// passes, since these tests exercise resolution/fallback/dispatch, not
+// scope-checking itself (that is covered by policygate's own package and by
+// TestInvoke_DeniesOnInsufficientScope below).
+func testDescriptor(t *testing.T, capID capability.ID) capability.Descriptor {
+	t.Helper()
+	d, err := capability.New(capability.Config{
+		ID: capID, Kind: capability.KindTool, Version: "1.0.0",
+		Summary: "test", SideEffectClass: capability.EffectRead,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func generousReq(t *testing.T, capID capability.ID) InvokeRequest {
+	t.Helper()
+	return InvokeRequest{
+		CapabilityID: capID, Descriptor: testDescriptor(t, capID), Arguments: []byte(`{}`),
+		RemainingCostMicros: 1_000_000, RemainingDeadlineMs: 60_000,
+	}
 }
 
 // --- Construction ---
@@ -160,7 +181,7 @@ func TestInvoke_HappyPathReturnsNormalizedResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.send_email"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.send_email"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +200,7 @@ func TestInvoke_NoCandidatesIsATypedFailure(t *testing.T) {
 	reg := registryWith(t) // empty
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, &fakeDispatcher{}, obs.NewNoop())
 
-	_, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.send_email"))
+	_, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.send_email"))
 	if err == nil || perr.AsError(err).Code() != "TOOLEXEC_NO_TOOL_SATISFIES_CAPABILITY" {
 		t.Fatalf("expected TOOLEXEC_NO_TOOL_SATISFIES_CAPABILITY, got %v", err)
 	}
@@ -199,7 +220,7 @@ func TestInvoke_InvalidArgumentsNeverReachesDispatch(t *testing.T) {
 	val := markerValidator{marker: "input-schema-marker"}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, val, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.send_email"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.send_email"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +241,7 @@ func TestInvoke_NonIdempotentDispatchedNeverFallsBack(t *testing.T) {
 	disp := &fakeDispatcher{errors: map[tool.ID]error{"a": perr.New(perr.Unavailable, "TRANSIENT")}}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.send_email"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.send_email"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +265,7 @@ func TestInvoke_IdempotentDispatchedFailureFallsBack(t *testing.T) {
 	}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.search"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.search"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +286,7 @@ func TestInvoke_NeverFallsBackAcrossSideEffectClasses(t *testing.T) {
 	disp := &fakeDispatcher{errors: map[tool.ID]error{"a": perr.New(perr.Unavailable, "TRANSIENT")}}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.op"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.op"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +312,7 @@ func TestInvoke_SkipsMismatchedSideEffectCandidateButTriesTheNextCompatibleOne(t
 	}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.op"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.op"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +333,7 @@ func TestInvoke_AllCandidatesMismatchedSideEffectIsATypedFailure(t *testing.T) {
 	disp := &fakeDispatcher{errors: map[tool.ID]error{"a": perr.New(perr.Unavailable, "TRANSIENT")}}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.op"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.op"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +354,7 @@ func TestInvoke_TimeoutIsNeverRetryable(t *testing.T) {
 	disp := &fakeDispatcher{errors: map[tool.ID]error{"a": perr.New(perr.DeadlineExceeded, "TIMEOUT")}}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.op"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.op"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +383,7 @@ func TestInvoke_OutputValidationFailureIsAToolFailure(t *testing.T) {
 	val := markerValidator{marker: "output-schema-marker"}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, val, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.op"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.op"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,11 +398,126 @@ func TestInvoke_ResultCarriesToolIDAndTimestamp(t *testing.T) {
 	disp := &fakeDispatcher{results: map[tool.ID][]byte{"crm.search.v1": []byte(`{"count":3}`)}}
 
 	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
-	out, err := svc.Invoke(context.Background(), testEC(), generousReq("crm.search"))
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.search"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out.Result.OccurredAtUnixMillis() == 0 {
 		t.Fatal("result should carry a non-zero timestamp from the ExecutionContext clock")
+	}
+}
+
+// --- Policy gate: real scope resolution ([09 §3.8]) ---
+
+// descriptorWithScopes builds a capability.Descriptor for capID requiring
+// the given scopes — the Authorization stage's source of truth
+// ([09 §3.8] "Verified claims + capability required_scopes").
+func descriptorWithScopes(t *testing.T, capID capability.ID, scopes []string) capability.Descriptor {
+	t.Helper()
+	d, err := capability.New(capability.Config{
+		ID: capID, Kind: capability.KindTool, Version: "1.0.0",
+		Summary: "test", SideEffectClass: capability.EffectRead, RequiredScopes: scopes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestInvoke_RejectsDescriptorCapabilityMismatch(t *testing.T) {
+	tl := validTool(t, "crm.search.v1", "crm.search", true, capability.EffectRead)
+	reg := registryWith(t, tl)
+	disp := &fakeDispatcher{}
+
+	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
+	req := InvokeRequest{
+		CapabilityID: "crm.search", Descriptor: testDescriptor(t, "crm.some_other_capability"),
+		Arguments: []byte(`{}`), RemainingCostMicros: 1_000_000, RemainingDeadlineMs: 60_000,
+	}
+	_, err := svc.Invoke(context.Background(), testEC(), req)
+	if err == nil || perr.AsError(err).Code() != "TOOLEXEC_DESCRIPTOR_MISMATCH" {
+		t.Fatalf("expected TOOLEXEC_DESCRIPTOR_MISMATCH, got %v", err)
+	}
+	if len(disp.calls) != 0 {
+		t.Fatal("expected the dispatcher never to be called for a mismatched descriptor")
+	}
+}
+
+// TestInvoke_DeniesOnInsufficientScope proves the policy gate now evaluates
+// the CAPABILITY's own required_scopes against the caller's granted scopes,
+// closing the gap where RequiredScopes was previously hardcoded to nil and
+// could never deny anything.
+func TestInvoke_DeniesOnInsufficientScope(t *testing.T) {
+	tl := validTool(t, "crm.search.v1", "crm.search", true, capability.EffectRead)
+	reg := registryWith(t, tl)
+	disp := &fakeDispatcher{}
+
+	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
+	req := InvokeRequest{
+		CapabilityID: "crm.search", Descriptor: descriptorWithScopes(t, "crm.search", []string{"crm.read"}),
+		Arguments: []byte(`{}`), RemainingCostMicros: 1_000_000, RemainingDeadlineMs: 60_000,
+	}
+	// testEC's principal carries no scopes at all.
+	out, err := svc.Invoke(context.Background(), testEC(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Failed || out.Failure.Category != tool.FailurePolicyDenied {
+		t.Fatalf("expected a policy_denied failure for insufficient scope, got %+v", out)
+	}
+	if len(disp.calls) != 0 {
+		t.Fatal("expected the dispatcher never to be called when the policy gate denies")
+	}
+}
+
+func TestInvoke_AllowsWhenGrantedScopesSatisfyRequired(t *testing.T) {
+	tl := validTool(t, "crm.search.v1", "crm.search", true, capability.EffectRead)
+	reg := registryWith(t, tl)
+	disp := &fakeDispatcher{results: map[tool.ID][]byte{"crm.search.v1": []byte(`{"count":1}`)}}
+
+	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
+	ec, err := execctx.Root(execctx.Config{
+		Tenant: "tnt", Correlation: "c",
+		Principal: shared.Principal{Subject: "p1", Scopes: []string{"crm.read"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := InvokeRequest{
+		CapabilityID: "crm.search", Descriptor: descriptorWithScopes(t, "crm.search", []string{"crm.read"}),
+		Arguments: []byte(`{}`), RemainingCostMicros: 1_000_000, RemainingDeadlineMs: 60_000,
+	}
+	out, err := svc.Invoke(context.Background(), ec, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Failed {
+		t.Fatalf("expected success once granted scopes satisfy required_scopes, got failure: %+v", out.Failure)
+	}
+}
+
+// TestInvoke_RequiresApprovalFromToolDeclaration proves RequiresApproval now
+// comes from the tool's OWN declaration (tool.ApprovalPolicy.Required) via
+// policygate.InputFromDescriptorAndTool, not a value this package invents.
+func TestInvoke_RequiresApprovalFromToolDeclaration(t *testing.T) {
+	cfg := toolConfig("crm.delete.v1", "crm.delete", true, capability.EffectDestructive)
+	cfg.Approval = tool.ApprovalPolicy{Required: true, TimeoutSeconds: 300}
+	tl, err := tool.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := registryWith(t, tl)
+	disp := &fakeDispatcher{}
+
+	svc, _ := New(fakeToolRegistrySource{reg}, alwaysValidValidator{}, disp, obs.NewNoop())
+	out, err := svc.Invoke(context.Background(), testEC(), generousReq(t, "crm.delete"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Failed || out.Failure.Detail != "requires_approval" {
+		t.Fatalf("expected a requires_approval failure, got %+v", out)
+	}
+	if len(disp.calls) != 0 {
+		t.Fatal("expected the dispatcher never to be called when approval is required")
 	}
 }

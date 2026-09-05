@@ -9,12 +9,16 @@ import (
 
 	airuntimev1 "github.com/airuntime/platform/gen/go/airuntime/v1"
 	apporchestrator "github.com/airuntime/platform/internal/app/orchestrator"
+	"github.com/airuntime/platform/internal/app/ports"
 	apprun "github.com/airuntime/platform/internal/app/run"
 	appstream "github.com/airuntime/platform/internal/app/stream"
 	"github.com/airuntime/platform/internal/domain/capability"
 	execdom "github.com/airuntime/platform/internal/domain/execution"
+	"github.com/airuntime/platform/internal/domain/model"
 	streamdom "github.com/airuntime/platform/internal/domain/stream"
 	perr "github.com/airuntime/platform/internal/platform/errors"
+	"github.com/airuntime/platform/internal/platform/execctx"
+	"github.com/airuntime/platform/internal/platform/obs"
 )
 
 // RunServer implements the generated RunServiceServer ([20 §3]). StartRun,
@@ -24,9 +28,11 @@ import (
 // ([16 §3.1.2], [ADR-0021]).
 type RunServer struct {
 	airuntimev1.UnimplementedRunServiceServer
-	orchestrator *apporchestrator.Service
-	stream       *appstream.Service
-	runs         *apprun.Service
+	orchestrator  *apporchestrator.Service
+	stream        *appstream.Service
+	runs          *apprun.Service
+	platformAudit ports.PlatformAuditWriter
+	obs           obs.Facilities
 }
 
 // NewRunServer wires the adapter to the orchestrator, streaming, and
@@ -34,8 +40,10 @@ type RunServer struct {
 // unavailable ([20 §14] "a service the deployment does not run returns
 // Unimplemented," matching how a deployment without NATS_URL leaves the
 // entire plugin host absent rather than serving a partial surface).
-func NewRunServer(orchestrator *apporchestrator.Service, stream *appstream.Service, runs *apprun.Service) *RunServer {
-	return &RunServer{orchestrator: orchestrator, stream: stream, runs: runs}
+// platformAudit records the [23 §3.8] auth-decision denial contextFrom can
+// itself produce (no tenant claim resolved at all — [A5 §4.8b], [ADR-0043]).
+func NewRunServer(orchestrator *apporchestrator.Service, stream *appstream.Service, runs *apprun.Service, platformAudit ports.PlatformAuditWriter, o obs.Facilities) *RunServer {
+	return &RunServer{orchestrator: orchestrator, stream: stream, runs: runs, platformAudit: platformAudit, obs: o}
 }
 
 // Register attaches the service to a gRPC server.
@@ -45,10 +53,14 @@ func (s *RunServer) Register(g *grpc.Server) {
 
 // StartRun begins a run via internal/app/orchestrator.Service — the Stage
 // Runner's minimal real pipeline ([06 §3.4], see that package's own doc
-// comment for this increment's exact scope). Pure transport: map the wire
-// request to StartRequest, invoke the use case, map the outcome back.
+// comment for this increment's exact scope). Two mutually exclusive modes
+// share this one RPC ([04 §3.9] "the consumer calls StartRun either
+// way"): direct-dispatch (requirement_kind set) and model-driven
+// (prompt set) — StartRunRequest's own field comments state which fields
+// belong to which mode. Pure transport either way: map the wire request,
+// invoke the use case, map the outcome back.
 func (s *RunServer) StartRun(ctx context.Context, req *airuntimev1.StartRunRequest) (*airuntimev1.StartRunResponse, error) {
-	ec, err := contextFrom(ctx)
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "StartRun")
 	if err != nil {
 		return nil, toStatus(nil, err)
 	}
@@ -56,6 +68,15 @@ func (s *RunServer) StartRun(ctx context.Context, req *airuntimev1.StartRunReque
 		return nil, toStatus(ec, perr.New(perr.Unimplemented, "START_RUN_NOT_CONFIGURED"))
 	}
 
+	if req.GetPrompt() != "" {
+		return s.startTurn(ctx, ec, req)
+	}
+	return s.startDirectDispatch(ctx, ec, req)
+}
+
+// startDirectDispatch implements StartRun's original mode: resolve one
+// fixed capability requirement and dispatch it.
+func (s *RunServer) startDirectDispatch(ctx context.Context, ec *execctx.ExecutionContext, req *airuntimev1.StartRunRequest) (*airuntimev1.StartRunResponse, error) {
 	kind, err := capabilityKindFromWire(req.GetRequirementKind())
 	if err != nil {
 		return nil, toStatus(ec, err)
@@ -85,6 +106,34 @@ func (s *RunServer) StartRun(ctx context.Context, req *airuntimev1.StartRunReque
 		resp.FailureCategory = string(out.Failure.Category)
 	}
 	return resp, nil
+}
+
+// startTurn implements StartRun's model-driven mode
+// (internal/app/orchestrator.Service.StartTurn, [06 §3.4.1]'s bounded
+// tool-calling loop).
+func (s *RunServer) startTurn(ctx context.Context, ec *execctx.ExecutionContext, req *airuntimev1.StartRunRequest) (*airuntimev1.StartRunResponse, error) {
+	kinds := make([]capability.Kind, 0, len(req.GetAvailableCapabilityKinds()))
+	for _, k := range req.GetAvailableCapabilityKinds() {
+		mapped, err := capabilityKindFromWire(k)
+		if err != nil {
+			return nil, toStatus(ec, err)
+		}
+		kinds = append(kinds, mapped)
+	}
+
+	out, err := s.orchestrator.StartTurn(ctx, ec, apporchestrator.StartTurnRequest{
+		Prompt: req.GetPrompt(), AvailableCapabilityKinds: kinds,
+		ModelRequirement: model.Requirement{Capabilities: []model.Capability{model.CapToolCalling}},
+		BudgetTokens:     req.GetBudgetTokens(), BudgetCostMicros: req.GetBudgetCostMicros(),
+	})
+	if err != nil {
+		return nil, toStatus(ec, err)
+	}
+
+	return &airuntimev1.StartRunResponse{
+		RunId: out.RunID, Success: out.Success, RejectionReason: out.RejectionReason,
+		FinalText: out.FinalText, BudgetExhausted: out.BudgetExhausted, Iterations: int32(out.Iterations),
+	}, nil
 }
 
 // capabilityKindFromWire / sideEffectClassFromWire map the closed sets
@@ -138,7 +187,7 @@ func sideEffectClassFromWire(c airuntimev1.SideEffectClass) (capability.SideEffe
 // carries the real graph_seq in each event, never renumbering ([16 §3.3, §3.4.2]).
 func (s *RunServer) StreamRun(req *airuntimev1.StreamRunRequest, srv grpc.ServerStreamingServer[airuntimev1.StreamRunResponse]) error {
 	ctx := srv.Context()
-	ec, err := contextFrom(ctx)
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "StreamRun")
 	if err != nil {
 		return toStatus(nil, err)
 	}
@@ -156,7 +205,7 @@ func (s *RunServer) StreamRun(req *airuntimev1.StreamRunRequest, srv grpc.Server
 // and map the domain snapshot onto the wire. Deadline enforcement is centralized
 // in the interceptor stack ([20 §7, §10], interceptors.go), not here.
 func (s *RunServer) GetRun(ctx context.Context, req *airuntimev1.GetRunRequest) (*airuntimev1.GetRunResponse, error) {
-	ec, err := contextFrom(ctx)
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "GetRun")
 	if err != nil {
 		return nil, toStatus(nil, err)
 	}

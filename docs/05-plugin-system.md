@@ -573,6 +573,8 @@ flowchart LR
 
 **Trust policy is a deployment decision, not a marketplace one** — an operator chooses which publishers are trusted. A regulated deployment may trust only first-party publishers while an internal one trusts an organizational namespace, and neither requires a code change.
 
+**Key-based verification is implemented; keyless is deferred** ([ADR-0044]): `lifecycle.Ed25519Verifier` checks an Ed25519 signature over the manifest digest against a per-deployment allowlist of (publisher identity → public key) configured through `lifecycle.Config`, matching this section's "trust policy per deployment." No `PluginSource` in this codebase produces a Fulcio/Rekor keyless bundle yet; when one does, that is the trigger to add a keyless `SignatureVerifier` implementation alongside the key-based one — the interface does not change.
+
 #### 3.12.3 Marketplace concerns and their homes
 
 | Concern | Where it lives | Why |

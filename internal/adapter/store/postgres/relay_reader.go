@@ -31,7 +31,8 @@ func (r *RelayReader) Unpublished(ctx context.Context, limit int) ([]ports.Event
 		limit = 100
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT id, tenant_id, type, correlation, payload
+		SELECT id, tenant_id, type, schema_version, run_id, correlation, causation_id,
+		       occurred_at, producer, trace_context, graph_node_id, payload
 		FROM outbox_events
 		WHERE published_at IS NULL
 		ORDER BY occurred_at ASC
@@ -43,10 +44,18 @@ func (r *RelayReader) Unpublished(ctx context.Context, limit int) ([]ports.Event
 
 	var out []ports.Event
 	for rows.Next() {
-		var e ports.Event
-		if err := rows.Scan(&e.ID, &e.TenantID, &e.Type, &e.Correlation, &e.Payload); err != nil {
+		var (
+			e                                       ports.Event
+			runID, causationID, traceCtx, graphNode *string
+		)
+		if err := rows.Scan(&e.ID, &e.TenantID, &e.Type, &e.SchemaVersion, &runID, &e.Correlation,
+			&causationID, &e.OccurredAt, &e.Producer, &traceCtx, &graphNode, &e.Payload); err != nil {
 			return nil, perr.New(perr.Unavailable, "OUTBOX_SCAN_FAILED")
 		}
+		e.RunID = deref(runID)
+		e.CausationID = deref(causationID)
+		e.TraceContext = deref(traceCtx)
+		e.GraphNodeID = deref(graphNode)
 		out = append(out, e)
 	}
 	return out, nil

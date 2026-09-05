@@ -33,6 +33,12 @@ type Logger interface {
 type Span interface {
 	End()
 	SetAttr(key, value string)
+	// TraceContext returns the W3C traceparent string for this span, so a
+	// caller can attach it to an outbound artifact — an event envelope
+	// ([17 §3.4]), an audit record — without importing an OTel type
+	// ([25 §4] no vendor identifiers outside the adapter). Empty when
+	// tracing is not configured (obs.NewNoop).
+	TraceContext() string
 }
 
 // Tracer starts spans correlated to the execution context.

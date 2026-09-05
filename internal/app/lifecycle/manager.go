@@ -13,50 +13,103 @@
 // notes): T1 structural admission (manifest, ABI range, every descriptor —
 // [05 §3.13]) is fully real, reusing capability.New/capreg.PluginVersion's
 // own construction-time validation. T2 behavioural admission (handshake,
-// health) is real via the injected PluginInstancePort. Signature/SBOM/
-// build-provenance verification (also nominally T1, [05 §3.12.2]) is a
-// named extension point — SignatureVerifier — not a real Sigstore/cosign
-// integration; no signing infrastructure exists anywhere in this codebase
-// to verify against yet. T3 (safety: scope escalation, egress allowlist)
-// is a RUNTIME observation concern ([18 §8]), not a static admission-time
-// check, and is out of scope here for the same reason it is out of scope
-// for every other admission-time component.
+// health) is real via the injected PluginInstancePort. Signature
+// verification (also nominally T1, [05 §3.12.2]) is real for the key-based
+// mode — Ed25519Verifier — via SignatureVerifier; keyless (Fulcio/Rekor) is
+// a named, deferred extension ([ADR-0044]), since no PluginSource in this
+// codebase produces a keyless bundle yet. SBOM scanning and build-provenance
+// policy remain unenforced, marketplace/T4-T5 concerns ([05 §3.13]). T3
+// (safety: scope escalation, egress allowlist) is a RUNTIME observation
+// concern ([18 §8]), not a static admission-time check, and is out of scope
+// here for the same reason it is out of scope for every other admission-time
+// component.
 package lifecycle
 
 import (
 	"context"
+	"crypto/ed25519"
 
 	"github.com/airuntime/platform/internal/app/ports"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capability"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/tool"
 	"github.com/airuntime/platform/internal/domain/toolreg"
 	perr "github.com/airuntime/platform/internal/platform/errors"
 	"github.com/airuntime/platform/internal/platform/execctx"
+	"github.com/airuntime/platform/internal/platform/ids"
 	"github.com/airuntime/platform/internal/platform/obs"
 )
 
 // SignatureVerifier gates provenance ([05 §3.12.2] "Unsigned → rejected").
-// A named extension point rather than a real Sigstore/cosign
-// implementation: PermissiveVerifier (below) is the only implementation
-// this package ships, and it exists ONLY to make LocalSource's dev-only
-// admission path honest about what it does — accepting every artifact
-// as-is — rather than silently pretending to verify something with no
-// trust policy behind it. A real implementation is a separate, later
-// increment that needs its own trust-policy configuration ([05 §3.12.2]
-// "an operator chooses which publishers are trusted").
+// Two implementations ship: PermissiveVerifier (dev-only, see its own doc
+// comment) and Ed25519Verifier (real, key-based — [ADR-0044]). Kept as an
+// interface specifically so a keyless (Fulcio/Rekor) implementation can be
+// added later without changing Manager's admission logic.
 type SignatureVerifier interface {
 	Verify(ctx context.Context, ec *execctx.ExecutionContext, provenance ports.Provenance) error
 }
 
-// PermissiveVerifier accepts every artifact — see SignatureVerifier's doc
-// comment for why this is a deliberate, named placeholder rather than a
-// disguised skip. Used ONLY by dev-only sources (LocalSource); any source
-// intended for a real deployment MUST be paired with a real
-// SignatureVerifier, never this one.
+// PermissiveVerifier accepts every artifact. Used ONLY by dev-only sources
+// (LocalSource), which construct an empty ports.Provenance and so have
+// nothing for a real verifier to check — this makes that admission path
+// honest about doing no verification, rather than silently pretending to.
+// Any source intended for a real deployment MUST be paired with
+// Ed25519Verifier (or a future keyless implementation), never this one.
 type PermissiveVerifier struct{}
 
 func (PermissiveVerifier) Verify(ctx context.Context, ec *execctx.ExecutionContext, provenance ports.Provenance) error {
+	return nil
+}
+
+// TrustedPublisher binds a publisher identity to the Ed25519 public key
+// Ed25519Verifier checks that publisher's signatures against. Deployment
+// configuration ([18 §3.13] "publisher trust — a deployment-level policy"),
+// never tenant configuration and never persisted by the runtime itself
+// ([ADR-0000 P19]) — loaded the same way HostABI is, at the composition
+// root.
+type TrustedPublisher struct {
+	Identity  string
+	PublicKey ed25519.PublicKey
+}
+
+// Ed25519Verifier is the real, key-based SignatureVerifier ([ADR-0044]).
+// Keyless (Fulcio/Rekor) verification is deferred — no PluginSource in this
+// codebase produces that kind of bundle yet ([ADR-0000 P23] scope
+// discipline).
+type Ed25519Verifier struct {
+	trusted map[string]ed25519.PublicKey
+}
+
+// NewEd25519Verifier builds the verifier from a deployment's trust policy.
+// An empty list is valid — every artifact is then rejected as
+// PLUGIN_PUBLISHER_NOT_TRUSTED, which is the correct fail-closed behavior
+// for a deployment that has not yet configured any trusted publisher
+// ([ADR-0000 P8]).
+func NewEd25519Verifier(trusted []TrustedPublisher) Ed25519Verifier {
+	m := make(map[string]ed25519.PublicKey, len(trusted))
+	for _, t := range trusted {
+		m[t.Identity] = t.PublicKey
+	}
+	return Ed25519Verifier{trusted: m}
+}
+
+// Verify checks provenance.Signature against provenance.ManifestDigest
+// using the public key configured for provenance.PublisherIdentity. An
+// identity absent from the trust policy, a missing digest/signature, or a
+// signature that does not verify are all rejected ([ADR-0000 P8] fail
+// closed) — never a partial or best-effort pass.
+func (v Ed25519Verifier) Verify(ctx context.Context, ec *execctx.ExecutionContext, provenance ports.Provenance) error {
+	key, ok := v.trusted[provenance.PublisherIdentity]
+	if !ok {
+		return perr.New(perr.Denied, "PLUGIN_PUBLISHER_NOT_TRUSTED")
+	}
+	if len(provenance.Signature) == 0 || len(provenance.ManifestDigest) == 0 {
+		return perr.New(perr.Denied, "PLUGIN_UNSIGNED")
+	}
+	if !ed25519.Verify(key, provenance.ManifestDigest, provenance.Signature) {
+		return perr.New(perr.Denied, "PLUGIN_SIGNATURE_INVALID")
+	}
 	return nil
 }
 
@@ -123,6 +176,7 @@ type Manager struct {
 	newID         InstanceIDGenerator
 	hostABI       int
 	obs           obs.Facilities
+	audit         ports.PlatformAuditWriter
 }
 
 // Config is Manager's construction input.
@@ -135,7 +189,7 @@ type Config struct {
 }
 
 // New constructs a Manager.
-func New(cfg Config, registry CapabilityRegistryPublisher, instances InstanceRegistrar, toolRegistry ToolRegistryPublisher, toolRegistrar PluginToolRegistrar, verifier SignatureVerifier, newID InstanceIDGenerator, o obs.Facilities) (*Manager, error) {
+func New(cfg Config, registry CapabilityRegistryPublisher, instances InstanceRegistrar, toolRegistry ToolRegistryPublisher, toolRegistrar PluginToolRegistrar, verifier SignatureVerifier, newID InstanceIDGenerator, auditWriter ports.PlatformAuditWriter, o obs.Facilities) (*Manager, error) {
 	if cfg.HostABI <= 0 {
 		return nil, perr.New(perr.Invalid, "LIFECYCLE_HOST_ABI_REQUIRED")
 	}
@@ -157,9 +211,12 @@ func New(cfg Config, registry CapabilityRegistryPublisher, instances InstanceReg
 	if newID == nil {
 		return nil, perr.New(perr.Invalid, "LIFECYCLE_ID_GENERATOR_REQUIRED")
 	}
+	if auditWriter == nil {
+		return nil, perr.New(perr.Invalid, "LIFECYCLE_AUDIT_WRITER_REQUIRED")
+	}
 	return &Manager{
 		registry: registry, instances: instances, toolRegistry: toolRegistry, toolRegistrar: toolRegistrar,
-		verifier: verifier, newID: newID, hostABI: cfg.HostABI, obs: o,
+		verifier: verifier, newID: newID, hostABI: cfg.HostABI, obs: o, audit: auditWriter,
 	}, nil
 }
 
@@ -266,6 +323,18 @@ func (m *Manager) admitOne(ctx context.Context, ec *execctx.ExecutionContext, ar
 		return AdmissionOutcome{Name: name, Version: version, RejectionReason: "activation_failed"}
 	}
 
+	// --- audit BEFORE the atomic publish below ([23 §3.8] "audit write
+	// fails -> fail the operation — an unauditable action must not
+	// proceed"). instances.Register/registry.Refresh are synchronous,
+	// void, and have no rollback: once they run, admission cannot be
+	// un-published. This is therefore the last point at which "fail the
+	// operation" can still be honored literally, so the audit write gates
+	// the publish rather than following it. ---
+	if err := m.recordAdmission(ctx, ec, name, version, audit.Allow, ""); err != nil {
+		m.observeRejection(ctx, ec, name, version, "audit_write_failed")
+		return AdmissionOutcome{Name: name, Version: version, RejectionReason: "audit_write_failed"}
+	}
+
 	// --- publish atomically ([05 §3.4.1] "LM->>REG: register capabilities... (atomic)") ---
 	m.instances.Register(ctx, ec, instance, artifact.Conn)
 	m.registry.Refresh(m.registry.Snapshot().WithVersion(v))
@@ -301,6 +370,38 @@ func (m *Manager) admitOne(ctx context.Context, ec *execctx.ExecutionContext, ar
 	m.obs.Meter.Count("lifecycle_admission_total", obs.F("outcome", "admitted"))
 
 	return AdmissionOutcome{Name: name, Version: version, Admitted: true}
+}
+
+// recordAdmission writes the [23 §3.8] "Plugin admission, quarantine,
+// removal" audit fact ([A5 §4.8b], [ADR-0043]). Admission runs under
+// execctx.System — deployment-wide, not a single tenant's request — so this
+// always goes to the tenant-less platform_audit_records table, never
+// audit_records. Its error return is load-bearing: [23 §3.8] "audit write
+// fails -> fail the operation — an unauditable action must not proceed"
+// means an admission whose audit fact could not be written must not be
+// published, so callers on the Allow path must treat a non-nil return as a
+// rejection. Rejection-path callers (already failing the operation for an
+// unrelated reason) log-only on a nested audit failure — there is no
+// separate "operation" left to fail twice.
+func (m *Manager) recordAdmission(ctx context.Context, ec *execctx.ExecutionContext, name capreg.PluginName, version capreg.Version, decision audit.Decision, reason string) error {
+	detail := map[string]string{}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	err := m.audit.Record(ctx, ec, audit.PlatformRecord{
+		ID:            ids.New("aud"),
+		EventType:     audit.EventPluginAdmission,
+		Actor:         audit.Actor{Subject: ec.Principal().Subject, AssertedBy: ec.Principal().AssertedBy},
+		Decision:      decision,
+		Resource:      map[string]string{"plugin_name": string(name), "plugin_version": string(version)},
+		Detail:        detail,
+		CorrelationID: ec.Correlation(),
+		OccurredAt:    ec.Clock().Now(),
+	})
+	if err != nil {
+		m.obs.Log.Error(ctx, ec, "lifecycle.audit_write_failed", obs.F("plugin_name", string(name)), obs.F("plugin_version", string(version)))
+	}
+	return err
 }
 
 // toolFromCapability builds the tool.Tool that dispatches a plugin-admitted
@@ -378,6 +479,7 @@ func (m *Manager) reject(ctx context.Context, ec *execctx.ExecutionContext, name
 		obs.F("plugin_name", string(name)), obs.F("plugin_version", string(version)),
 		obs.F("reason", reason), obs.F("cause", cause.Error()))
 	m.obs.Meter.Count("lifecycle_admission_total", obs.F("outcome", "rejected"), obs.F("reason", reason))
+	_ = m.recordAdmission(ctx, ec, name, version, audit.Deny, reason)
 	return AdmissionOutcome{Name: name, Version: version, RejectionReason: reason}
 }
 
@@ -385,4 +487,5 @@ func (m *Manager) observeRejection(ctx context.Context, ec *execctx.ExecutionCon
 	m.obs.Log.Error(ctx, ec, "lifecycle.rejected",
 		obs.F("plugin_name", string(name)), obs.F("plugin_version", string(version)), obs.F("reason", reason))
 	m.obs.Meter.Count("lifecycle_admission_total", obs.F("outcome", "rejected"), obs.F("reason", reason))
+	_ = m.recordAdmission(ctx, ec, name, version, audit.Deny, reason)
 }

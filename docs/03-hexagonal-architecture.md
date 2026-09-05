@@ -265,6 +265,7 @@ Every port in the system, its declaring package, and its owning document. **This
 | `WorkflowHistoryStore` | `app/workflowrt` | `adapter/store/postgres` | [07 §5] |
 | `TaskQueue` | `app/workflowrt` | `adapter/bus/jetstream` | [07 §6] |
 | `EventPublisher` | multiple L2 packages | `adapter/bus/jetstream` | [17 §6] |
+| `EventConsumer` | `app/eventconsumer` | `adapter/bus/jetstream` | [17 §3.8, §3.10, §3.11] |
 | `StreamSink` | `app/orchestrator` | `adapter/grpcapi`, `adapter/sse` | [16 §10] |
 | `BlobStore` | `app/ingestion` | `adapter/blob/s3` | [22 §11] |
 | `Clock` | `platform/clock` | `platform/clock`, test fakes | [ADR-0000 P9] |

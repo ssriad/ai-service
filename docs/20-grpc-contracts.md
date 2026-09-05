@@ -44,7 +44,7 @@ The API surface a consuming application programs against, and the contract the S
 
 ## 3. The service catalogue
 
-Seven services in `airuntime.v1`, all **T1 — stable** ([ADR-0017]).
+Seven services were the original catalogue; §3.2 and §3.3 each resolve a gap the seven left open by adding one more, for nine total in `airuntime.v1`, all **T1 — stable** ([ADR-0017]).
 
 | Service | RPCs | Notes |
 |---|---|---|
@@ -55,6 +55,8 @@ Seven services in `airuntime.v1`, all **T1 — stable** ([ADR-0017]).
 | **CapabilityService** | `ListCapabilities` · `DescribeCapability` | Read-only, tenant- and principal-scoped |
 | **TenantService** | `GetTenantStatus` · `SuspendTenant` · `ExportTenantData` · `DeleteTenant` | **No `CreateTenant`** ([04 §3.7.3]) |
 | **DiagnosticsService** | `GetExecutionGraph` · `GetCostBreakdown` · `GetLatencyBreakdown` · `ReplayRun` · `WatchRun` ⇊ | §3.1 |
+| **EventService** | `Subscribe` ⇊ | §3.2 |
+| **AuditService** | `ListAuditRecords` | §3.3 |
 
 ⇊ = server-streaming.
 
@@ -90,6 +92,21 @@ Seven services in `airuntime.v1`, all **T1 — stable** ([ADR-0017]).
 **This keeps [ADR-0000 P2] intact for the broker** — a consumer subscribing directly would make JetStream's semantics a public contract, and replacing the broker would break every consumer.
 
 > **This is a decision I have made in order to specify the surface, not one you have ratified.** If direct bus access is preferred for efficiency, say so and §3.2 becomes a different design — but the subject grammar then becomes permanent.
+
+### 3.3 `AuditService` — resolving the audit-from-middleware increment's read gap
+
+[18 §3.13.2] names audit-from-middleware as a disciplinary control to close before P1; [23 §3.8] specifies the audit taxonomy AND its own access requirement: "access is separately authorized... access to audit is itself audited." That second half is unimplementable without a read path — there is no access to audit the access of when nothing can read the audit trail back.
+
+**Resolution: a minimal, tenant-scoped read surface, `AuditService.ListAuditRecords`, a ninth service in `airuntime.v1`.**
+
+| Property | Value |
+|---|---|
+| Scope | `audit.read` — its own scope, distinct from any resource-read scope ([23 §3.8] "separately authorized") |
+| Filtering | By event type only; no free-text or cross-tenant query |
+| Pagination | `page_size` + opaque `page_token`, per §4's convention |
+| Self-audit | Every call records its own `AUDIT_EVENT_TYPE_AUDIT_ACCESS` fact ([23 §3.8] I10, [ADR-0043]) |
+
+**Not in this increment's scope, named rather than silently absent:** filtering by actor, resource, or time range; export; and any UI/operator console consuming this RPC. `ListAuditRecords` is the read primitive those would be built on, not those features themselves.
 
 ---
 
@@ -228,6 +245,8 @@ Outermost first. **Order is load-bearing, not incidental.**
 | Metrics before auth | Rejected requests are load and must be counted |
 | Rate limiting after tenant | It is per-tenant; it cannot run before the tenant is known |
 | Validation last | No point validating a request that will be rejected |
+
+**Implementation status (2026-08-22):** Position 6 (Claims: signature, issuer, audience, expiry) is real — [ADR-0045] verifies the `x-airuntime-claims` JWT ([§9]) against a deployment-configured key, collapsed with position 5 into one interceptor since both are one cryptographic operation over one token. Position 5's OTHER half — caller service identity via the separate `authorization` header ([§9], mTLS or service JWT for the consuming application itself) — is not yet built; it is a distinct mechanism ADR-0045 does not address. Position 7's grant-ceiling check remains unbuilt pending `ConfigurationProvider` ([18 §3.4.3], [ADR-0045] D3). Rate limiting (8) is not yet built either.
 
 ---
 

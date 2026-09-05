@@ -86,6 +86,7 @@ func (s recSpan) SetAttr(k, v string) {
 	s.r.attrs[k] = v
 	s.r.mu.Unlock()
 }
+func (s recSpan) TraceContext() string { return "" }
 
 type recMeter struct{ r *recordingFacilities }
 

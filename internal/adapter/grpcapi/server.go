@@ -7,7 +7,9 @@ import (
 
 	airuntimev1 "github.com/airuntime/platform/gen/go/airuntime/v1"
 	appconv "github.com/airuntime/platform/internal/app/conversation"
+	"github.com/airuntime/platform/internal/app/ports"
 	domain "github.com/airuntime/platform/internal/domain/conversation"
+	"github.com/airuntime/platform/internal/platform/obs"
 )
 
 // ConversationServer implements the generated ConversationServiceServer
@@ -16,12 +18,16 @@ import (
 // contract — no orchestration logic here.
 type ConversationServer struct {
 	airuntimev1.UnimplementedConversationServiceServer
-	svc *appconv.Service
+	svc           *appconv.Service
+	platformAudit ports.PlatformAuditWriter
+	obs           obs.Facilities
 }
 
 // NewConversationServer wires the adapter to its application service.
-func NewConversationServer(svc *appconv.Service) *ConversationServer {
-	return &ConversationServer{svc: svc}
+// platformAudit records the [23 §3.8] auth-decision denial contextFrom can
+// itself produce (no tenant claim resolved at all — [A5 §4.8b], [ADR-0043]).
+func NewConversationServer(svc *appconv.Service, platformAudit ports.PlatformAuditWriter, o obs.Facilities) *ConversationServer {
+	return &ConversationServer{svc: svc, platformAudit: platformAudit, obs: o}
 }
 
 // Register attaches the service to a gRPC server.
@@ -34,7 +40,7 @@ func (s *ConversationServer) Register(g *grpc.Server) {
 // validation interceptor ([20 §10 pos 9], interceptors.go), so by the time the
 // handler runs the key is guaranteed present.
 func (s *ConversationServer) CreateConversation(ctx context.Context, req *airuntimev1.CreateConversationRequest) (*airuntimev1.CreateConversationResponse, error) {
-	ec, err := contextFrom(ctx)
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "CreateConversation")
 	if err != nil {
 		return nil, toStatus(nil, err)
 	}
@@ -50,7 +56,7 @@ func (s *ConversationServer) CreateConversation(ctx context.Context, req *airunt
 
 // GetConversation loads a conversation, tenant-scoped through the context.
 func (s *ConversationServer) GetConversation(ctx context.Context, req *airuntimev1.GetConversationRequest) (*airuntimev1.GetConversationResponse, error) {
-	ec, err := contextFrom(ctx)
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "GetConversation")
 	if err != nil {
 		return nil, toStatus(nil, err)
 	}

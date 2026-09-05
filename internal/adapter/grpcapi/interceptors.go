@@ -22,15 +22,19 @@ import (
 //	2  Tracing       span started before auth, so auth failures are traceable
 //	3  Metrics       counts every request, including rejected ones (no tenant_id label)
 //	4  Logging       correlation bound as early as possible
-//	5  Claims        (extraction only — AuthInterceptor, in claims.go)
+//	5+6 Auth+Claims  claim JWT verified — signature, issuer, audience, expiry
+//	                 (AuthInterceptor, in claims.go, [ADR-0045])
 //	8  Deadline      every RPC requires a bounded deadline ([20 §7], [20 I4])
 //	9  Validation    request-shape + idempotency-key ([20 §4.1], [20 I7])
 //	   -> handler
 //
-// Positions 6 (claim signature/issuer/audience/expiry verification) and 7
-// (grant-ceiling check) are NOT built: their mechanism is owned by ADR-0012 and
-// ADR-0013, both still Backlog. They are explicit extension points, slotted
-// between Claims and Deadline in the assembly, and MUST NOT be inferred here.
+// [20 §10] lists positions 5 ("Authentication") and 6 ("Claims") separately;
+// [ADR-0045] collapses them into ONE interceptor, because verifying a JWT's
+// signature/issuer/audience/expiry is a single cryptographic operation over
+// one token, not two separable steps. Position 7 (grant-ceiling check) is
+// still NOT built: it requires the tenant grant ceiling delivered via
+// ConfigurationProvider ([18 §3.4.3], [18 I15]), which does not exist yet —
+// a named, open gap ([ADR-0045] D3), not inferred here.
 //
 // Observability flows EXCLUSIVELY through obs.Facilities. Interceptors 2–4 run
 // BEFORE the ExecutionContext is constructed (position 7), so they pass a nil
@@ -49,17 +53,22 @@ type Interceptors struct {
 	// requires an idempotency key ([20 §4.1]: Create*/Start*/Ingest*/Register*
 	// and ResolveApproval). A missing key on one of these is Invalid ([20 I7]).
 	idempotencyRequired map[string]bool
+	// authConfig is the claim JWT verification policy ([ADR-0045]). The zero
+	// value means unconfigured — claims are parsed but not cryptographically
+	// verified (AuthConfig's own doc comment).
+	authConfig AuthConfig
 }
 
 // NewInterceptors constructs the stack. deadlineCap is the maximum a client may
 // request ([20 §7]); idempotencyRequired names the methods in §4.1's required
-// class. Both are supplied by the composition root — this adapter defines no
-// policy of its own.
-func NewInterceptors(o obs.Facilities, deadlineCap time.Duration, idempotencyRequired map[string]bool) *Interceptors {
+// class; authConfig is the claim JWT verification policy ([ADR-0045],
+// NewAuthConfig). All three are supplied by the composition root — this
+// adapter defines no policy of its own.
+func NewInterceptors(o obs.Facilities, deadlineCap time.Duration, idempotencyRequired map[string]bool, authConfig AuthConfig) *Interceptors {
 	if deadlineCap <= 0 {
 		deadlineCap = 30 * time.Second
 	}
-	return &Interceptors{obs: o, deadlineCap: deadlineCap, idempotencyRequired: idempotencyRequired}
+	return &Interceptors{obs: o, deadlineCap: deadlineCap, idempotencyRequired: idempotencyRequired, authConfig: authConfig}
 }
 
 // idempotencyKeyed is implemented by every request carrying an idempotency key.
@@ -245,18 +254,19 @@ func (i *Interceptors) validateUnary() grpc.UnaryServerInterceptor {
 // --- Assembly -------------------------------------------------------------
 
 // UnaryChain returns the unary interceptors outermost-first in the exact order
-// of [20 §10]. Positions 6–7 (signature verification, grant ceiling) are the
-// gap between AuthInterceptor and the deadline check — extension points, not
-// yet built (ADR-0012/ADR-0013 Backlog).
+// of [20 §10]. Positions 5+6 (authentication, claim verification) are one
+// interceptor here ([ADR-0045] D4). Position 7 (grant-ceiling check) remains
+// the gap between it and the deadline check — a named, open extension
+// point pending ConfigurationProvider ([ADR-0045] D3), not built here.
 func (i *Interceptors) UnaryChain() []grpc.UnaryServerInterceptor {
 	return []grpc.UnaryServerInterceptor{
-		i.recoverUnary(),   // 1
-		i.traceUnary(),     // 2
-		i.metricsUnary(),   // 3
-		i.logUnary(),       // 4
-		AuthInterceptor(),  // 5 (claims extraction only)
-		i.deadlineUnary(),  // 8
-		i.validateUnary(),  // 9
+		i.recoverUnary(),              // 1
+		i.traceUnary(),                // 2
+		i.metricsUnary(),              // 3
+		i.logUnary(),                  // 4
+		AuthInterceptor(i.authConfig), // 5+6
+		i.deadlineUnary(),             // 8
+		i.validateUnary(),             // 9
 	}
 }
 
@@ -265,12 +275,12 @@ func (i *Interceptors) UnaryChain() []grpc.UnaryServerInterceptor {
 // behaviorally equivalent ([20 §5]).
 func (i *Interceptors) StreamChain() []grpc.StreamServerInterceptor {
 	return []grpc.StreamServerInterceptor{
-		i.recoverStream(),      // 1
-		i.traceStream(),        // 2
-		i.metricsStream(),      // 3
-		i.logStream(),          // 4
-		AuthStreamInterceptor(), // 5 (claims extraction only)
-		i.deadlineStream(),     // 8
+		i.recoverStream(),                   // 1
+		i.traceStream(),                     // 2
+		i.metricsStream(),                   // 3
+		i.logStream(),                       // 4
+		AuthStreamInterceptor(i.authConfig), // 5+6
+		i.deadlineStream(),                  // 8
 	}
 }
 

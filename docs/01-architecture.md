@@ -1354,7 +1354,7 @@ It is deliberately hostile to casual use: explicitly declared, separately audite
 | # | Question | Impact if wrong | Owner | Resolved in |
 |---|---|---|---|---|
 | Q1 | Does the Capability Registry's semantic index live in pgvector alongside knowledge embeddings, or in a separate index? | Sharing couples registry availability to knowledge-index operations; separating adds a component | Platform | [05 §3.2], [13] |
-| Q2 | Is the claim assertion format a JWT the consumer signs, or a runtime-issued exchange token? | Affects consumer integration effort and revocation latency | Platform + first consumer | [18 §2], [ADR-0013] |
+| ~~Q2~~ | ~~Is the claim assertion format a JWT the consumer signs, or a runtime-issued exchange token?~~ | — | ✅ **Resolved 2026-08-22 — consumer-signed JWT.** [ADR-0045]: signature/issuer/audience/expiry verified against a deployment-configured key; the runtime never issues or exchanges tokens. Grant-ceiling enforcement ([18 §3.4.3]) stays open pending `ConfigurationProvider` |
 | Q3 | Does the runtime need a separate read path (CQRS) for conversation history at scale, or does the write model serve reads adequately? | Retrofitting a read model after schema commitments is expensive | Platform | [02], [A5] |
 | Q4 | Should `runtime-consumer` and `runtime-workflow` be one role? Their scaling signals differ but their workloads are both queue-driven | Merging simplifies ops; splitting is already done and cheap to keep | Platform | [04 §3] |
 | Q5 | What is the scale envelope — tenants, concurrent conversations, corpus size — at 12 months? (inherited [00 Q5]) | Order-of-magnitude errors change [ADR-0001] and [ADR-0006] | Product owner | [04], [22 §12] |

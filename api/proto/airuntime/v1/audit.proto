@@ -1,0 +1,72 @@
+// AuditService is a PUBLIC, stable T1 surface ([20 §3], [23 §3.8]) — the
+// minimal read path over a tenant's audit trail. Identity and authorization
+// travel in request metadata ([18 §3.4], [20 §9]); ListAuditRecords itself
+// requires the audit.read scope, separate from any resource-read scope
+// ([23 §3.8] "separately authorized"), and every call is itself recorded as
+// an AUDIT_EVENT_TYPE_AUDIT_ACCESS fact ([23 §3.8] I10 "auditing the
+// auditors").
+syntax = "proto3";
+
+package airuntime.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/v1;airuntimev1";
+
+service AuditService {
+  // ListAuditRecords returns one page of the caller's tenant's audit trail,
+  // oldest-to-newest, optionally narrowed to one event type. Pagination is
+  // opaque and server-generated ([20 §5]) — never offset-based.
+  rpc ListAuditRecords(ListAuditRecordsRequest) returns (ListAuditRecordsResponse);
+}
+
+// AuditEventType mirrors internal/domain/audit.EventType's closed
+// taxonomy ([23 §3.8]'s "Recorded | Always" table). Adding a value is
+// additive; consumers tolerate unknown values.
+enum AuditEventType {
+  AUDIT_EVENT_TYPE_UNSPECIFIED = 0;
+  AUDIT_EVENT_TYPE_AUTH_DECISION = 1;
+  AUDIT_EVENT_TYPE_CAPABILITY_RESOLUTION = 2;
+  AUDIT_EVENT_TYPE_INVOCATION = 3;
+  AUDIT_EVENT_TYPE_PLUGIN_ADMISSION = 4;
+  AUDIT_EVENT_TYPE_AUDIT_ACCESS = 5;
+}
+
+// AuditDecision mirrors internal/domain/audit.Decision — both allow and
+// deny are recorded and returned ([18 §3.12]: "BOTH recorded").
+enum AuditDecision {
+  AUDIT_DECISION_UNSPECIFIED = 0;
+  AUDIT_DECISION_ALLOW = 1;
+  AUDIT_DECISION_DENY = 2;
+}
+
+message ListAuditRecordsRequest {
+  // event_type narrows the listing to one event type; UNSPECIFIED matches
+  // every type.
+  AuditEventType event_type = 1;
+  // page_size caps the page; the server clamps to its own bound regardless
+  // of what is requested ([ADR-0000 P6]).
+  int32 page_size = 2;
+  // page_token is opaque and server-generated; empty selects the first page.
+  string page_token = 3;
+}
+
+message ListAuditRecordsResponse {
+  repeated AuditRecord records = 1;
+  // next_page_token is empty when this is the last page.
+  string next_page_token = 2;
+}
+
+message AuditRecord {
+  string id = 1;
+  AuditEventType event_type = 2;
+  string actor_subject = 3;
+  string actor_asserted_by = 4;
+  AuditDecision decision = 5;
+  map<string, string> resource = 6;
+  map<string, string> detail = 7;
+  string run_id = 8;
+  string correlation_id = 9;
+  string trace_id = 10;
+  google.protobuf.Timestamp occurred_at = 11;
+}

@@ -14,5 +14,5 @@ import (
 func testInterceptors() *grpcapi.Interceptors {
 	return grpcapi.NewInterceptors(obs.NewNoop(), 30*time.Second, map[string]bool{
 		airuntimev1.ConversationService_CreateConversation_FullMethodName: true,
-	})
+	}, grpcapi.AuthConfig{})
 }

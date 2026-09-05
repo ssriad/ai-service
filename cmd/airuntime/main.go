@@ -38,8 +38,10 @@ import (
 	adapterstream "github.com/airuntime/platform/internal/adapter/stream"
 	"github.com/airuntime/platform/internal/adapter/telemetry/otel"
 	toolexecadapter "github.com/airuntime/platform/internal/adapter/toolexec"
+	appaudit "github.com/airuntime/platform/internal/app/audit"
 	appconfig "github.com/airuntime/platform/internal/app/config"
 	appconv "github.com/airuntime/platform/internal/app/conversation"
+	appeventconsumer "github.com/airuntime/platform/internal/app/eventconsumer"
 	"github.com/airuntime/platform/internal/app/gateway"
 	"github.com/airuntime/platform/internal/app/lifecycle"
 	apporchestrator "github.com/airuntime/platform/internal/app/orchestrator"
@@ -57,10 +59,12 @@ import (
 	"github.com/airuntime/platform/internal/platform/obs"
 )
 
-// store is the concrete backing: a UnitOfWork and a GraphReader.
+// store is the concrete backing: a UnitOfWork, a GraphReader, and an
+// AuditReader.
 type store interface {
 	ports.UnitOfWork
 	ports.GraphReader
+	ports.AuditReader
 }
 
 func main() {
@@ -112,12 +116,16 @@ func main() {
 	if redisBuf != nil {
 		observers = append(observers, redisBuf)
 	}
-	st, pgPool, closeStore := chooseStore(ctx, cfg, observers...)
+	st, platformAudit, pgPool, closeStore := chooseStore(ctx, cfg, observers...)
 	defer closeStore()
 
 	convSvc := appconv.New(st, facilities)
 	streamSvc := appstream.New(adapterstream.NewDegradingSource(st, hub, redisBuf), facilities)
 	runSvc := apprun.New(st, facilities) // GetRun: read-only snapshot over the graph.
+	auditSvc, err := appaudit.New(st, st, facilities)
+	if err != nil {
+		log.Fatalf("audit service: %v", err)
+	}
 
 	// The OpenAI-compatible provider adapter is constructed here from DEPLOYMENT
 	// configuration ([15 §3.11], [ADR-0000 P19]) — endpoint and API key from the
@@ -134,7 +142,8 @@ func main() {
 	// composition root, and lets its health feed the readiness surface below.
 	openaiAdapter := chooseOpenAIAdapter(cfg.openai)
 	anthropicAdapter := chooseAnthropicAdapter(cfg.anthropic)
-	if router := chooseGateway(cfg, facilities, openaiAdapter, anthropicAdapter); router != nil {
+	router := chooseGateway(cfg, facilities, openaiAdapter, anthropicAdapter)
+	if router != nil {
 		log.Printf("gateway router configured")
 	}
 
@@ -150,9 +159,21 @@ func main() {
 	// live, proven the same way chooseGateway proves the model gateway's
 	// wiring before any request path calls it, but no plugin instance can
 	// be dispatched to yet.
-	hostServer, toolExecSvc, capRegistry := buildPluginHost(cfg, facilities, configResolver)
+	hostServer, toolExecSvc, capRegistry := buildPluginHost(cfg, facilities, configResolver, platformAudit)
 	if hostServer != nil {
 		log.Printf("plugin host configured (tool execution service: %v)", toolExecSvc != nil)
+	}
+
+	// EventService.Subscribe ([20 §3.2], [17 Q2]) — the only sanctioned way
+	// anything outside the runtime touches the event bus. Its own JetStream
+	// connection, separate from the plugin host's and the relay binary's:
+	// each is an independent NATS client with its own lifecycle, matching
+	// how the plugin host's publisher above is already independent of the
+	// relay's. Absent, not disabled, when NATS_URL is unset — the same
+	// discipline chooseOpenAIAdapter and buildPluginHost already apply.
+	eventSvc := buildEventConsumerService(cfg, facilities)
+	if eventSvc != nil {
+		log.Printf("event consumer configured")
 	}
 
 	// The orchestrator (internal/app/orchestrator, the Stage Runner's
@@ -165,8 +186,19 @@ func main() {
 	// every other optional adapter here.
 	var orchestratorSvc *apporchestrator.Service
 	if hostServer != nil {
+		// router is a concrete *gateway.Router that may itself be nil (no
+		// provider configured) — passed through an explicit typed-nil check
+		// rather than directly, since assigning a nil *gateway.Router to the
+		// ModelCompleter interface parameter would produce a NON-nil
+		// interface value wrapping a nil pointer, defeating
+		// orchestrator.Service's own `s.completer == nil` guard (the classic
+		// Go "nil interface vs. nil concrete value" pitfall).
+		var completer apporchestrator.ModelCompleter
+		if router != nil {
+			completer = router
+		}
 		var err error
-		orchestratorSvc, err = apporchestrator.New(st, capRegistry, toolExecSvc, facilities)
+		orchestratorSvc, err = apporchestrator.New(st, capRegistry, toolExecSvc, completer, facilities)
 		if err != nil {
 			log.Fatalf("orchestrator: %v", err)
 		}
@@ -175,16 +207,25 @@ func main() {
 	// The interceptor stack ([20 §10]) is assembled here, outermost-first, and
 	// nowhere else — its order is load-bearing and asserted by a test ([20 I8]).
 	// deadlineCap bounds every RPC ([20 §7]); idempotencyRequired names the RPCs
-	// in [20 §4.1]'s required class. Positions 6–7 (signature verification, grant
-	// ceiling) are unbuilt extension points pending ADR-0012/ADR-0013.
+	// in [20 §4.1]'s required class; authConfig is the claim JWT verification
+	// policy ([ADR-0045]) — zero value when AUTH_JWT_* is unset, the same
+	// "absence, not a disabled flag" pattern as every other optional adapter in
+	// this file. Position 7 (grant-ceiling check) remains an unbuilt extension
+	// point pending ConfigurationProvider ([ADR-0045] D3).
+	authConfig, err := buildAuthConfig(cfg.auth)
+	if err != nil {
+		log.Fatalf("auth config: %v", err)
+	}
 	interceptors := grpcapi.NewInterceptors(facilities, cfg.idempotencyDeadline, map[string]bool{
 		airuntimev1.ConversationService_CreateConversation_FullMethodName: true,
 		airuntimev1.RunService_StartRun_FullMethodName:                    true,
-	})
+	}, authConfig)
 
 	g := grpc.NewServer(interceptors.ServerOptions()...)
-	grpcapi.NewConversationServer(convSvc).Register(g)
-	grpcapi.NewRunServer(orchestratorSvc, streamSvc, runSvc).Register(g)
+	grpcapi.NewConversationServer(convSvc, platformAudit, facilities).Register(g)
+	grpcapi.NewRunServer(orchestratorSvc, streamSvc, runSvc, platformAudit, facilities).Register(g)
+	grpcapi.NewAuditServer(auditSvc, platformAudit, facilities).Register(g)
+	grpcapi.NewEventServer(eventSvc, platformAudit, facilities).Register(g)
 	if hostServer != nil {
 		hostServer.Register(g)
 	}
@@ -257,16 +298,18 @@ func runAndDrain(g *grpc.Server, lis net.Listener, hs *health.Server, drainTimeo
 // chooseStore selects the store implementation, wiring the commit observers.
 // Postgres in a real deployment; memory for offline boot and smoke checks.
 // Returns the pgxpool.Pool too (nil for memory) so its liveness can feed the
-// readiness surface without a second, divergent connection.
-func chooseStore(ctx context.Context, cfg deploymentConfig, observers ...ports.GraphCommitObserver) (store, *pgxpool.Pool, func()) {
+// readiness surface without a second, divergent connection. The
+// PlatformAuditWriter ([A5 §4.8b], [ADR-0043]) always matches the chosen
+// backend — there is no independent "audit store" configuration knob.
+func chooseStore(ctx context.Context, cfg deploymentConfig, observers ...ports.GraphCommitObserver) (store, ports.PlatformAuditWriter, *pgxpool.Pool, func()) {
 	if cfg.store == "postgres" {
 		pool, err := pgxpool.New(ctx, cfg.databaseURL)
 		if err != nil {
 			log.Fatalf("postgres pool: %v", err)
 		}
-		return postgres.New(pool, observers...), pool, func() { pool.Close() }
+		return postgres.New(pool, observers...), postgres.NewPlatformAudit(pool), pool, func() { pool.Close() }
 	}
-	return memory.New(observers...), nil, func() {}
+	return memory.New(observers...), memory.NewPlatformAudit(), nil, func() {}
 }
 
 // buildObservability constructs the OTel-backed obs.Facilities from
@@ -462,7 +505,7 @@ func chooseGateway(cfg deploymentConfig, facilities obs.Facilities, openaiAdapte
 // than silently accepting events it cannot deliver ([ADR-0000 P19]-style
 // "absence, not a disabled flag," the same rule chooseOpenAIAdapter and
 // chooseAnthropicAdapter already apply to their own credentials).
-func buildPluginHost(cfg deploymentConfig, facilities obs.Facilities, configResolver *appconfig.Resolver) (*pluginhostadapter.HostServer, *apptoolexec.Service, *pluginhostadapter.CapabilityRegistryHolder) {
+func buildPluginHost(cfg deploymentConfig, facilities obs.Facilities, configResolver *appconfig.Resolver, platformAudit ports.PlatformAuditWriter) (*pluginhostadapter.HostServer, *apptoolexec.Service, *pluginhostadapter.CapabilityRegistryHolder) {
 	if cfg.natsURL == "" {
 		return nil, nil, nil
 	}
@@ -507,7 +550,7 @@ func buildPluginHost(cfg deploymentConfig, facilities obs.Facilities, configReso
 	// Manager itself does not change when they arrive ([05 §3.12.1]).
 	lcm, err := lifecycle.New(
 		lifecycle.Config{HostABI: cfg.hostABI}, capRegistry, directory, toolRegistry, dispatcher, lifecycle.PermissiveVerifier{},
-		func() capreg.InstanceID { return capreg.InstanceID(ids.New("inst")) }, facilities)
+		func() capreg.InstanceID { return capreg.InstanceID(ids.New("inst")) }, platformAudit, facilities)
 	if err != nil {
 		log.Fatalf("lifecycle manager: %v", err)
 	}
@@ -567,6 +610,38 @@ func buildPluginHost(cfg deploymentConfig, facilities obs.Facilities, configReso
 	// proving the wiring compiles end to end before any request path exists
 	// to exercise it.
 	return server, toolSvc, capRegistry
+}
+
+// buildAuthConfig resolves the deployment's raw JWT verification settings
+// into grpcapi.AuthConfig ([ADR-0045] D2). Returns the zero AuthConfig
+// (unconfigured) when auth.configured() is false — "absence, not a disabled
+// flag," the same discipline every other optional adapter in this file
+// follows.
+func buildAuthConfig(auth authConfig) (grpcapi.AuthConfig, error) {
+	if !auth.configured() {
+		return grpcapi.AuthConfig{}, nil
+	}
+	return grpcapi.NewAuthConfig(auth.signingMethod, []byte(auth.verificationKey), auth.issuer, auth.audience)
+}
+
+// buildEventConsumerService wires EventService.Subscribe's application
+// service over its own JetStream connection ([20 §3.2], [17 Q2]) — absent,
+// not disabled, when NATS_URL is unset, the same "absence, not a disabled
+// flag" discipline buildPluginHost applies to its own connection above.
+func buildEventConsumerService(cfg deploymentConfig, facilities obs.Facilities) *appeventconsumer.Service {
+	if cfg.natsURL == "" {
+		return nil
+	}
+	pub, _, err := jetstream.Connect(context.Background(), cfg.natsURL)
+	if err != nil {
+		log.Fatalf("event consumer jetstream: %v", err)
+	}
+	consumer := jetstream.NewConsumer(pub.JetStream())
+	svc, err := appeventconsumer.New(consumer, facilities)
+	if err != nil {
+		log.Fatalf("event consumer service: %v", err)
+	}
+	return svc
 }
 
 // randomToken mints a binding token's raw bytes — crypto/rand, deliberately

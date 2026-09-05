@@ -80,7 +80,30 @@ type deploymentConfig struct {
 	// streams"): how long the server waits for in-flight work to finish after
 	// SIGTERM before forcing a stop.
 	drainTimeout time.Duration
+
+	// auth is the claim JWT verification policy ([ADR-0045], [20 §10]
+	// positions 5+6). Zero value (signingMethod == "") means unconfigured —
+	// the SAME "absence, not a disabled flag" pattern pluginTLS uses: claims
+	// are still parsed from the wire's JWT, just not cryptographically
+	// verified, rather than this deployment silently accepting a stronger
+	// guarantee than it actually provides.
+	auth authConfig
 }
+
+// authConfig is the deployment's raw JWT verification settings, before
+// grpcapi.NewAuthConfig resolves signingMethod/verificationKey into a real
+// jwt.SigningMethod and parsed key. Kept as plain strings here (not
+// grpcapi.AuthConfig) so cmd/airuntime's config package never imports the
+// adapter layer for a type it only carries, matching providerConfig's own
+// separation from the adapter it configures.
+type authConfig struct {
+	signingMethod   string // "" = unconfigured
+	verificationKey string // raw HMAC secret, or PEM-encoded public key
+	issuer          string
+	audience        string
+}
+
+func (c authConfig) configured() bool { return c.signingMethod != "" }
 
 type otelConfig struct {
 	enabled            bool
@@ -390,6 +413,17 @@ func loadConfig() (deploymentConfig, []error) {
 	}
 
 	cfg.drainTimeout = l.duration("DRAIN_TIMEOUT", 20*time.Second)
+
+	cfg.auth = authConfig{
+		signingMethod:   os.Getenv("AUTH_JWT_SIGNING_METHOD"),
+		verificationKey: os.Getenv("AUTH_JWT_VERIFICATION_KEY"),
+		issuer:          os.Getenv("AUTH_JWT_ISSUER"),
+		audience:        os.Getenv("AUTH_JWT_AUDIENCE"),
+	}
+	if set := boolCount(cfg.auth.signingMethod != "", cfg.auth.verificationKey != "", cfg.auth.issuer != "", cfg.auth.audience != ""); set != 0 && set != 4 {
+		l.fail("AUTH_JWT_SIGNING_METHOD/AUTH_JWT_VERIFICATION_KEY/AUTH_JWT_ISSUER/AUTH_JWT_AUDIENCE",
+			"must all be set together or all be empty — a partial JWT verification configuration would silently fall back to unverified claims")
+	}
 
 	return cfg, l.errs
 }

@@ -30,11 +30,18 @@ func (o outboxReader) Unpublished(ctx context.Context, limit int) ([]Message, er
 	out := make([]Message, len(evs))
 	for i, e := range evs {
 		out[i] = Message{
-			ID:          e.ID,
-			Type:        e.Type,
-			TenantID:    e.TenantID,
-			Correlation: e.Correlation,
-			Payload:     e.Payload,
+			ID:            e.ID,
+			Type:          e.Type,
+			SchemaVersion: e.SchemaVersion,
+			TenantID:      e.TenantID,
+			RunID:         e.RunID,
+			Correlation:   e.Correlation,
+			CausationID:   e.CausationID,
+			OccurredAt:    e.OccurredAt,
+			Producer:      e.Producer,
+			TraceContext:  e.TraceContext,
+			GraphNodeID:   e.GraphNodeID,
+			Payload:       e.Payload,
 		}
 	}
 	return out, nil

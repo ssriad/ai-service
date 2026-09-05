@@ -2,9 +2,11 @@ package lifecycle
 
 import (
 	"context"
+	"crypto/ed25519"
 	"testing"
 
 	"github.com/airuntime/platform/internal/app/ports"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capability"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/tool"
@@ -15,6 +17,15 @@ import (
 )
 
 // --- fakes ---
+
+type fakeAuditWriter struct {
+	records []audit.PlatformRecord
+}
+
+func (f *fakeAuditWriter) Record(ctx context.Context, ec *execctx.ExecutionContext, r audit.PlatformRecord) error {
+	f.records = append(f.records, r)
+	return nil
+}
 
 type fakeSource struct {
 	artifacts []ports.DiscoveredPlugin
@@ -113,28 +124,32 @@ func TestNew_RequiresEveryDependency(t *testing.T) {
 	toolRegistrar := &fakeToolRegistrar{}
 	ver := PermissiveVerifier{}
 	gen := sequentialIDs()
+	auditWriter := &fakeAuditWriter{}
 
-	if _, err := New(Config{}, reg, inst, toolReg, toolRegistrar, ver, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_HOST_ABI_REQUIRED" {
+	if _, err := New(Config{}, reg, inst, toolReg, toolRegistrar, ver, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_HOST_ABI_REQUIRED" {
 		t.Fatalf("expected host-abi-required, got %v", err)
 	}
 	cfg := Config{HostABI: 1}
-	if _, err := New(cfg, nil, inst, toolReg, toolRegistrar, ver, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_REGISTRY_REQUIRED" {
+	if _, err := New(cfg, nil, inst, toolReg, toolRegistrar, ver, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_REGISTRY_REQUIRED" {
 		t.Fatalf("expected registry-required, got %v", err)
 	}
-	if _, err := New(cfg, reg, nil, toolReg, toolRegistrar, ver, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_INSTANCES_REQUIRED" {
+	if _, err := New(cfg, reg, nil, toolReg, toolRegistrar, ver, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_INSTANCES_REQUIRED" {
 		t.Fatalf("expected instances-required, got %v", err)
 	}
-	if _, err := New(cfg, reg, inst, nil, toolRegistrar, ver, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_TOOL_REGISTRY_REQUIRED" {
+	if _, err := New(cfg, reg, inst, nil, toolRegistrar, ver, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_TOOL_REGISTRY_REQUIRED" {
 		t.Fatalf("expected tool-registry-required, got %v", err)
 	}
-	if _, err := New(cfg, reg, inst, toolReg, nil, ver, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_TOOL_REGISTRAR_REQUIRED" {
+	if _, err := New(cfg, reg, inst, toolReg, nil, ver, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_TOOL_REGISTRAR_REQUIRED" {
 		t.Fatalf("expected tool-registrar-required, got %v", err)
 	}
-	if _, err := New(cfg, reg, inst, toolReg, toolRegistrar, nil, gen, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_VERIFIER_REQUIRED" {
+	if _, err := New(cfg, reg, inst, toolReg, toolRegistrar, nil, gen, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_VERIFIER_REQUIRED" {
 		t.Fatalf("expected verifier-required, got %v", err)
 	}
-	if _, err := New(cfg, reg, inst, toolReg, toolRegistrar, ver, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_ID_GENERATOR_REQUIRED" {
+	if _, err := New(cfg, reg, inst, toolReg, toolRegistrar, ver, nil, auditWriter, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_ID_GENERATOR_REQUIRED" {
 		t.Fatalf("expected id-generator-required, got %v", err)
+	}
+	if _, err := New(cfg, reg, inst, toolReg, toolRegistrar, ver, gen, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "LIFECYCLE_AUDIT_WRITER_REQUIRED" {
+		t.Fatalf("expected audit-writer-required, got %v", err)
 	}
 }
 
@@ -145,7 +160,8 @@ func TestAdmitAll_ValidArtifactIsAdmittedAndPublished(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, err := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, err := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +203,18 @@ func TestAdmitAll_ValidArtifactIsAdmittedAndPublished(t *testing.T) {
 	if len(toolRegistrar.registered) != 1 {
 		t.Fatalf("expected PluginDispatcher.RegisterTool to be called exactly once, got %v", toolRegistrar.registered)
 	}
+
+	// [23 §3.8] "Plugin admission, quarantine, removal" — Always recorded.
+	if len(auditWriter.records) != 1 {
+		t.Fatalf("expected exactly 1 audit record for the admission, got %+v", auditWriter.records)
+	}
+	rec := auditWriter.records[0]
+	if rec.EventType != audit.EventPluginAdmission || rec.Decision != audit.Allow {
+		t.Fatalf("expected an Allow plugin_admission record, got %+v", rec)
+	}
+	if rec.Resource["plugin_name"] != "com.example.crm" || rec.Resource["plugin_version"] != "1.0.0" {
+		t.Fatalf("expected the audit record to identify the admitted plugin, got %+v", rec.Resource)
+	}
 }
 
 func TestAdmitAll_MultipleArtifactsEachGetIndependentOutcomes(t *testing.T) {
@@ -194,7 +222,8 @@ func TestAdmitAll_MultipleArtifactsEachGetIndependentOutcomes(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	good := validManifest()
 	goodEchoed := good
@@ -232,7 +261,8 @@ func TestAdmitAll_InvalidManifestIsRejected(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	manifest := validManifest()
 	manifest.Name = "" // invalid: capreg.Manifest requires a name
@@ -248,6 +278,15 @@ func TestAdmitAll_InvalidManifestIsRejected(t *testing.T) {
 	if len(inst.registered) != 0 {
 		t.Fatal("an invalid manifest must never reach instance registration")
 	}
+
+	// [23 §3.8]/[18 I15]: denials MUST be audited as completely as approvals.
+	if len(auditWriter.records) != 1 {
+		t.Fatalf("expected exactly 1 audit record for the rejection, got %+v", auditWriter.records)
+	}
+	rec := auditWriter.records[0]
+	if rec.EventType != audit.EventPluginAdmission || rec.Decision != audit.Deny || rec.Detail["reason"] != "manifest_invalid" {
+		t.Fatalf("expected a Deny plugin_admission record with reason manifest_invalid, got %+v", rec)
+	}
 }
 
 func TestAdmitAll_ProvenanceVerificationFailureIsRejected(t *testing.T) {
@@ -258,7 +297,8 @@ func TestAdmitAll_ProvenanceVerificationFailureIsRejected(t *testing.T) {
 	failingVerifier := verifierFunc(func(ctx context.Context, ec *execctx.ExecutionContext, p ports.Provenance) error {
 		return perr.New(perr.Denied, "UNTRUSTED_PUBLISHER")
 	})
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, failingVerifier, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, failingVerifier, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	source := fakeSource{artifacts: []ports.DiscoveredPlugin{{Manifest: validManifest(), Conn: &fakeConn{}}}}
 	outcomes, err := m.AdmitAll(context.Background(), testEC(t), source)
@@ -270,12 +310,82 @@ func TestAdmitAll_ProvenanceVerificationFailureIsRejected(t *testing.T) {
 	}
 }
 
+// TestAdmitAll_Ed25519SignedArtifactIsAdmitted proves the real, key-based
+// SignatureVerifier ([ADR-0044]) end to end through AdmitAll — not just the
+// verifier in isolation (verifier_test.go) — for a correctly signed
+// artifact from a trusted publisher.
+func TestAdmitAll_Ed25519SignedArtifactIsAdmitted(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := NewEd25519Verifier([]TrustedPublisher{{Identity: "acme", PublicKey: pub}})
+
+	reg := &fakeRegistryPublisher{}
+	inst := &fakeInstances{}
+	toolReg := &fakeToolRegistryPublisher{}
+	toolRegistrar := &fakeToolRegistrar{}
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, verifier, sequentialIDs(), auditWriter, obs.NewNoop())
+
+	manifest := validManifest()
+	echoed := manifest
+	echoed.Capabilities = []capability.Descriptor{testDescriptor(t, "crm.send_email")}
+	d := digest(manifest.Name + "@" + manifest.Version)
+	sig := ed25519.Sign(priv, d)
+	source := fakeSource{artifacts: []ports.DiscoveredPlugin{{
+		Manifest:   manifest,
+		Provenance: ports.Provenance{PublisherIdentity: "acme", ManifestDigest: d, Signature: sig},
+		Conn:       &fakeConn{handshakeResp: echoed, healthResp: ports.PluginHealth{Live: true, Ready: true}},
+	}}}
+
+	outcomes, err := m.AdmitAll(context.Background(), testEC(t), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !outcomes[0].Admitted {
+		t.Fatalf("expected a validly-signed artifact from a trusted publisher to be admitted, got %+v", outcomes[0])
+	}
+}
+
+// TestAdmitAll_Ed25519UnsignedArtifactIsRejected mirrors the above for the
+// fail-closed path: no signature at all.
+func TestAdmitAll_Ed25519UnsignedArtifactIsRejected(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := NewEd25519Verifier([]TrustedPublisher{{Identity: "acme", PublicKey: pub}})
+
+	reg := &fakeRegistryPublisher{}
+	inst := &fakeInstances{}
+	toolReg := &fakeToolRegistryPublisher{}
+	toolRegistrar := &fakeToolRegistrar{}
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, verifier, sequentialIDs(), auditWriter, obs.NewNoop())
+
+	source := fakeSource{artifacts: []ports.DiscoveredPlugin{{
+		Manifest:   validManifest(),
+		Provenance: ports.Provenance{PublisherIdentity: "acme"}, // no digest, no signature
+		Conn:       &fakeConn{},
+	}}}
+
+	outcomes, err := m.AdmitAll(context.Background(), testEC(t), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcomes[0].Admitted || outcomes[0].RejectionReason != "provenance_verification_failed" {
+		t.Fatalf("expected an unsigned artifact to be rejected as provenance_verification_failed, got %+v", outcomes[0])
+	}
+}
+
 func TestAdmitAll_HandshakeManifestMismatchIsRejected(t *testing.T) {
 	reg := &fakeRegistryPublisher{}
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	declared := validManifest()
 	echoed := declared
@@ -300,7 +410,8 @@ func TestAdmitAll_UnhealthyInstanceIsRejectedBeforeRegistration(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	manifest := validManifest()
 	echoed := manifest
@@ -325,7 +436,8 @@ func TestAdmitAll_NoCapabilitiesInHandshakeIsRejected(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	manifest := validManifest()
 	conn := &fakeConn{handshakeResp: manifest, healthResp: ports.PluginHealth{Live: true, Ready: true}} // no capabilities
@@ -345,13 +457,54 @@ func TestAdmitAll_SourceErrorPropagates(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop())
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
 
 	source := fakeSource{err: perr.New(perr.Unavailable, "SOURCE_DOWN")}
 	_, err := m.AdmitAll(context.Background(), testEC(t), source)
 	if err == nil || perr.AsError(err).Code() != "SOURCE_DOWN" {
 		t.Fatalf("expected the source's own error to propagate, got %v", err)
 	}
+}
+
+// TestAdmitAll_AuditWriteFailureBlocksPublication proves [23 §3.8]'s "audit
+// write fails -> fail the operation — an unauditable action must not
+// proceed" literally: instances.Register/registry.Refresh are synchronous,
+// void, and unrollbackable, so the audit write MUST run, and succeed,
+// before either — never after.
+func TestAdmitAll_AuditWriteFailureBlocksPublication(t *testing.T) {
+	reg := &fakeRegistryPublisher{}
+	inst := &fakeInstances{}
+	toolReg := &fakeToolRegistryPublisher{}
+	toolRegistrar := &fakeToolRegistrar{}
+	auditWriter := &failingAuditWriter{}
+	m, _ := New(Config{HostABI: 1}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop())
+
+	manifest := validManifest()
+	echoed := manifest
+	echoed.Capabilities = []capability.Descriptor{testDescriptor(t, "crm.send_email")}
+	conn := &fakeConn{handshakeResp: echoed, healthResp: ports.PluginHealth{Live: true, Ready: true}}
+	source := fakeSource{artifacts: []ports.DiscoveredPlugin{{Manifest: manifest, Conn: conn}}}
+
+	outcomes, err := m.AdmitAll(context.Background(), testEC(t), source)
+	if err != nil {
+		t.Fatalf("AdmitAll failed: %v", err)
+	}
+	if outcomes[0].Admitted || outcomes[0].RejectionReason != "audit_write_failed" {
+		t.Fatalf("expected audit_write_failed to block admission, got %+v", outcomes[0])
+	}
+	if len(inst.registered) != 0 {
+		t.Fatal("instances.Register must never run when the admission audit write failed")
+	}
+	if len(reg.Snapshot().Versions()) != 0 {
+		t.Fatal("registry.Refresh must never publish when the admission audit write failed")
+	}
+}
+
+type failingAuditWriter struct{}
+
+func (failingAuditWriter) Record(ctx context.Context, ec *execctx.ExecutionContext, r audit.PlatformRecord) error {
+	return perr.New(perr.Unavailable, "AUDIT_STORE_DOWN")
 }
 
 // --- ABI overlap, exercised end to end through the manager (not just capreg's own unit tests) ---
@@ -361,7 +514,8 @@ func TestAdmitAll_ABIOutOfRangeIsRejected(t *testing.T) {
 	inst := &fakeInstances{}
 	toolReg := &fakeToolRegistryPublisher{}
 	toolRegistrar := &fakeToolRegistrar{}
-	m, _ := New(Config{HostABI: 99}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), obs.NewNoop()) // host ABI far outside the manifest's declared range
+	auditWriter := &fakeAuditWriter{}
+	m, _ := New(Config{HostABI: 99}, reg, inst, toolReg, toolRegistrar, PermissiveVerifier{}, sequentialIDs(), auditWriter, obs.NewNoop()) // host ABI far outside the manifest's declared range
 
 	manifest := validManifest() // MinHostABI=1, MaxHostABI=1
 	echoed := manifest

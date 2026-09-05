@@ -24,6 +24,11 @@ import (
 // conversation ([18 §3.4]). The service checks it; it does not define policy.
 const ScopeStartConversation = "conversation.start"
 
+// eventProducer names this component for every event's Producer field
+// ([17 §3.4] "component and version that emitted it") — component only, no
+// build version yet available to app-layer code.
+const eventProducer = "conversation.Service"
+
 // Service coordinates conversation use cases over the outbound ports.
 type Service struct {
 	uow ports.UnitOfWork
@@ -85,21 +90,29 @@ func (s *Service) Start(ctx context.Context, ec *execctx.ExecutionContext, subje
 		if err != nil {
 			return perr.New(perr.Internal, "OUTCOME_ENCODE_FAILED")
 		}
-		if _, err := tx.Graph().Append(ctx, ec, ports.AppendNode{
+		outcomeNode, err := tx.Graph().Append(ctx, ec, ports.AppendNode{
 			RunID:              runID,
 			WorkflowInstanceID: conv.ID,
 			Type:               execution.NodeOutcome,
 			Stage:              "conversation.start",
 			ReplayRelevant:     true,
 			Payload:            outcome,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 		return tx.Events().Enqueue(ctx, ec, ports.Event{
-			ID:          ids.New("evt"),
-			Type:        "conversation.started",
-			Correlation: ec.Correlation(),
-			Payload:     []byte(conv.ID),
+			ID:            ids.New("evt"),
+			Type:          "conversation.started",
+			SchemaVersion: 1,
+			TenantID:      ec.Tenant().String(),
+			RunID:         runID,
+			Correlation:   ec.Correlation(),
+			OccurredAt:    ec.Clock().Now(),
+			Producer:      eventProducer,
+			TraceContext:  span.TraceContext(),
+			GraphNodeID:   outcomeNode.ID,
+			Payload:       []byte(conv.ID),
 		})
 	})
 	if err != nil {

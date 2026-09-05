@@ -527,6 +527,27 @@ CREATE INDEX ON cost_ledger (tenant_id, run_id);
 
 **`audit_records` and `cost_ledger` are append-only and never sampled** ([23 §3.3]). No `UPDATE` grant is issued on either; the application role has `INSERT` and `SELECT` only, which makes immutability a **permission**, not a convention.
 
+### 4.8b Platform audit records (tenant-less)
+
+`audit_records` above is tenant-scoped and RLS-bound — every row belongs to exactly one tenant. Two audit sources are not tenant-scoped by nature and cannot supply a `tenant_id`: plugin admission ([05 §3.4.1]'s Lifecycle Manager, run under `execctx.System`, mirroring §4.7's "Global, not tenant-scoped" plugins/capabilities/tools), and a gRPC request whose auth fails before any tenant claim resolves (`execctx.Root` refuses to construct a context at all when the tenant is empty — [01 I31] — so there is no tenant-bound `ExecutionContext` to attach the denial to). [ADR-0043] records why these need a second table rather than a nullable `tenant_id` or a sentinel tenant value.
+
+```sql
+CREATE TABLE platform_audit_records (
+  id           TEXT NOT NULL,
+  event_type   TEXT NOT NULL,
+  actor        JSONB NOT NULL,
+  decision     TEXT NOT NULL,                -- allow | deny
+  resource     JSONB NOT NULL,
+  detail       JSONB NOT NULL,
+  run_id       TEXT, correlation_id TEXT, trace_id TEXT,
+  occurred_at  TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (id, occurred_at)
+) PARTITION BY RANGE (occurred_at);
+CREATE INDEX ON platform_audit_records (event_type, occurred_at DESC);
+```
+
+Same columns as `audit_records` minus `tenant_id`, and **no RLS policy** — there is no tenant to isolate from, so a policy would be vacuous. Same immutability posture: the application role has `INSERT` and `SELECT` only, no `UPDATE`. Application code never chooses between the two tables directly; it holds either `ports.Tx.Audit()` (tenant-bound, inside a `Root`-derived transaction) or `ports.PlatformAuditWriter` (used with `execctx.System` contexts and pre-tenant-resolution denials) — the port in hand determines the table.
+
 **`cost_ledger.overhead_class` is what makes [ADR-0000 §10.2]'s 5% budget enforceable** — without it, "spend went up" cannot be attributed to more work versus more retrying.
 
 ### 4.9 Approvals

@@ -38,6 +38,7 @@ import (
 
 	"github.com/airuntime/platform/internal/app/ports"
 	apptoolexec "github.com/airuntime/platform/internal/app/toolexec"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capability"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/execution"
@@ -74,15 +75,20 @@ type ToolInvoker interface {
 
 // Service runs the minimal pipeline described in the package doc comment.
 type Service struct {
-	uow      ports.UnitOfWork
-	registry CapabilityRegistrySource
-	tools    ToolInvoker
-	newRunID func() string
-	obs      obs.Facilities
+	uow       ports.UnitOfWork
+	registry  CapabilityRegistrySource
+	tools     ToolInvoker
+	completer ModelCompleter
+	newRunID  func() string
+	obs       obs.Facilities
 }
 
-// New constructs the service.
-func New(uow ports.UnitOfWork, registry CapabilityRegistrySource, tools ToolInvoker, o obs.Facilities) (*Service, error) {
+// New constructs the service. completer may be nil — StartTurn (the
+// model-driven mode, model_turn.go) is then unavailable, while StartRun's
+// existing direct-dispatch mode is unaffected; mirrors how HostServer
+// leaves an unconfigured surface Unimplemented rather than serving a
+// partial one.
+func New(uow ports.UnitOfWork, registry CapabilityRegistrySource, tools ToolInvoker, completer ModelCompleter, o obs.Facilities) (*Service, error) {
 	if uow == nil {
 		return nil, perr.New(perr.Invalid, "ORCHESTRATOR_UOW_REQUIRED")
 	}
@@ -92,7 +98,7 @@ func New(uow ports.UnitOfWork, registry CapabilityRegistrySource, tools ToolInvo
 	if tools == nil {
 		return nil, perr.New(perr.Invalid, "ORCHESTRATOR_TOOLS_REQUIRED")
 	}
-	return &Service{uow: uow, registry: registry, tools: tools, newRunID: func() string { return ids.New("run") }, obs: o}, nil
+	return &Service{uow: uow, registry: registry, tools: tools, completer: completer, newRunID: func() string { return ids.New("run") }, obs: o}, nil
 }
 
 // StartRequest is one StartRun call's input — [06 §3.4] stage 1's "Turn
@@ -195,6 +201,7 @@ func (s *Service) StartRun(ctx context.Context, ec *execctx.ExecutionContext, re
 
 	if !ec.Principal().HasScope(ScopeStartRun) {
 		s.obs.Log.Error(ctx, ec, "orchestrator.start_run.denied")
+		s.auditAuthDecision(ctx, ec, map[string]string{"rpc": "StartRun", "scope": ScopeStartRun}, "scope_required")
 		return Outcome{}, perr.New(perr.Denied, "SCOPE_REQUIRED", perr.I("scope", ScopeStartRun))
 	}
 
@@ -266,9 +273,17 @@ func (s *Service) StartRun(ctx context.Context, ec *execctx.ExecutionContext, re
 		}
 		parentID = decisionNode.ID
 
+		capResolutionResource := map[string]string{"requirement_kind": string(req.RequirementKind)}
 		if !ok {
+			if err := s.recordAudit(ctx, ec, tx, audit.EventCapabilityResolution, audit.Deny, capResolutionResource, "no_capability_satisfies_requirement", runID); err != nil {
+				return err
+			}
 			outcome = Outcome{RunID: runID, RejectionReason: "no_capability_satisfies_requirement"}
 			return s.abort(ctx, ec, tx, runID, parentID, "capability_resolution", "no_capability_satisfies_requirement")
+		}
+		capResolutionResource["capability_id"] = winner.Descriptor.ID().String()
+		if err := s.recordAudit(ctx, ec, tx, audit.EventCapabilityResolution, audit.Allow, capResolutionResource, "", runID); err != nil {
+			return err
 		}
 		if err := appendStage("capability_resolution", "ok"); err != nil {
 			return err
@@ -294,10 +309,18 @@ func (s *Service) StartRun(ctx context.Context, ec *execctx.ExecutionContext, re
 		parentID = selectionNode.ID
 
 		invokeOutcome, err := s.tools.Invoke(ctx, ec, apptoolexec.InvokeRequest{
-			CapabilityID: winner.Descriptor.ID(), Arguments: req.Arguments,
+			CapabilityID: winner.Descriptor.ID(), Descriptor: winner.Descriptor, Arguments: req.Arguments,
 			RemainingCostMicros: req.BudgetCostMicros, RemainingDeadlineMs: deadlineMsRemaining(ctx, ec),
 		})
 		if err != nil {
+			return err
+		}
+		invocationResource := map[string]string{"capability_id": winner.Descriptor.ID().String()}
+		invocationDecision, invocationReason := audit.Allow, ""
+		if invokeOutcome.Failed {
+			invocationDecision, invocationReason = audit.Deny, string(invokeOutcome.Failure.Category)
+		}
+		if err := s.recordAudit(ctx, ec, tx, audit.EventInvocation, invocationDecision, invocationResource, invocationReason, runID); err != nil {
 			return err
 		}
 
@@ -355,6 +378,64 @@ func (s *Service) abort(ctx context.Context, ec *execctx.ExecutionContext, tx po
 	return err
 }
 
+// recordAudit writes a tenant-bound audit record ([23 §3.8] "Capability
+// resolution and every invocation") inside the CALLER's already-open
+// UnitOfWork transaction, so the audited decision and its audit record
+// commit atomically ([23 §3.8] "audit write fails -> fail the operation").
+// Returning its error to the caller (who returns it from the transaction
+// closure) is what makes that literal: an AuditWriter failure aborts the
+// whole transaction, so nothing it would have recorded is left published
+// without a matching audit fact.
+func (s *Service) recordAudit(ctx context.Context, ec *execctx.ExecutionContext, tx ports.Tx, eventType audit.EventType, decision audit.Decision, resource map[string]string, reason, runID string) error {
+	detail := map[string]string{}
+	if reason != "" {
+		detail["reason"] = reason
+	}
+	return tx.Audit().Record(ctx, ec, audit.Record{
+		ID:            ids.New("aud"),
+		EventType:     eventType,
+		Actor:         audit.Actor{Subject: ec.Principal().Subject, AssertedBy: ec.Principal().AssertedBy},
+		Decision:      decision,
+		Resource:      resource,
+		Detail:        detail,
+		RunID:         runID,
+		CorrelationID: ec.Correlation(),
+		OccurredAt:    ec.Clock().Now(),
+	})
+}
+
+// auditAuthDecision records the [23 §3.8] "Authentication and authorization
+// decisions, including denials" fact for a scope-gate check that runs
+// BEFORE StartRun/StartTurn open their own UnitOfWork transaction ([18 I15]
+// "denials MUST be audited as completely as approvals"). ec is already
+// tenant-bound (Root-derived) at this point — the caller passed a real
+// gRPC request — so this always goes to the tenant-scoped audit_records
+// table via a standalone one-statement transaction, never
+// platform_audit_records ([A5 §4.8b] is reserved for the genuinely
+// tenant-less case: no ec at all). A write failure is logged but does not
+// itself block the caller's own Denied return: the operation being audited
+// here was ALREADY refused (the scope check failed) before this call, so
+// there is no not-yet-taken action left to gate — unlike lifecycle
+// admission's Allow path, this is not a "fail the operation" situation.
+func (s *Service) auditAuthDecision(ctx context.Context, ec *execctx.ExecutionContext, resource map[string]string, reason string) {
+	err := s.uow.Do(ctx, ec, func(tx ports.Tx) error {
+		return tx.Audit().Record(ctx, ec, audit.Record{
+			ID:            ids.New("aud"),
+			EventType:     audit.EventAuthDecision,
+			Actor:         audit.Actor{Subject: ec.Principal().Subject, AssertedBy: ec.Principal().AssertedBy},
+			Decision:      audit.Deny,
+			Resource:      resource,
+			Detail:        map[string]string{"reason": reason},
+			RunID:         ec.RunID(),
+			CorrelationID: ec.Correlation(),
+			OccurredAt:    ec.Clock().Now(),
+		})
+	})
+	if err != nil {
+		s.obs.Log.Error(ctx, ec, "orchestrator.audit_write_failed", obs.F("event_type", string(audit.EventAuthDecision)))
+	}
+}
+
 func outcomeLabel(failed bool) string {
 	if failed {
 		return "failed"
@@ -379,19 +460,33 @@ func outcomeReason(o apptoolexec.InvokeOutcome) string {
 	return "completed"
 }
 
+// noDeadlineSetMs is returned by deadlineMsRemaining when the caller's
+// context carries no deadline at all. NOT zero: toolreg.Resolve's own
+// check is `tool.Timeout().DefaultMillis > cond.RemainingDeadlineMs`
+// ([09 §3.6.1] step 4) — every tool has a MANDATORY positive default
+// timeout ([ADR-0000 P6], enforced at tool.New construction), so a bare
+// zero would make every tool compare as exceeding "remaining" and be
+// rejected, silently inverting "no deadline" into "no time at all." In
+// real gRPC traffic this never happens (grpcapi.Interceptors.checkDeadline
+// rejects a request with no deadline BEFORE it reaches StartRun,
+// DEADLINE_REQUIRED) — this constant only matters for a caller that
+// invokes orchestrator.Service directly, bypassing that interceptor
+// (exactly what this package's own tests do). A large-but-finite bound,
+// not a true sentinel/infinity, keeps [ADR-0000 P6] "everything bounded"
+// honest even in that path.
+const noDeadlineSetMs = 24 * 60 * 60 * 1000 // 24h
+
 // deadlineMsRemaining reads the caller's own context deadline — the same
 // "deadline lives on context.Context, not ExecutionContext" pattern
 // internal/adapter/pluginhost.narrowedContextFrom and
 // grpcapi.Interceptors.checkDeadline both already apply — and measures
 // "now" via ec.Clock(), the ONE sanctioned time source in internal/app
 // ([25 §9]; time.Now() is banned here by the determinism analyzer, the
-// same rule that bans it in internal/domain). Zero (no deadline set) is a
-// legitimate value toolreg.RuntimeConditions already treats as
-// "unbounded" via its own zero-means-unset convention.
+// same rule that bans it in internal/domain).
 func deadlineMsRemaining(ctx context.Context, ec *execctx.ExecutionContext) int64 {
 	dl, ok := ctx.Deadline()
 	if !ok {
-		return 0
+		return noDeadlineSetMs
 	}
 	ms := dl.Sub(ec.Clock().Now()).Milliseconds()
 	if ms < 0 {

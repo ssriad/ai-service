@@ -5,6 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/airuntime/platform/internal/platform/execctx"
@@ -42,14 +43,29 @@ func (t *tracer) Start(ctx context.Context, ec *execctx.ExecutionContext, name s
 			attribute.String("correlation_id", ec.Correlation()),
 		)
 	}
-	return ctx, &span{inner: s}
+	return ctx, &span{ctx: ctx, inner: s}
 }
 
 // span implements obs.Span. It buffers a possible error flag set via SetAttr and
 // applies the span status on End, so the port needs no error-typed method.
 type span struct {
+	ctx     context.Context
 	inner   oteltrace.Span
 	errored bool
+}
+
+// traceContextPropagator formats a W3C traceparent string per spec —
+// reusing the SDK's own propagator rather than hand-formatting the
+// version/trace-id/span-id/flags fields.
+var traceContextPropagator = propagation.TraceContext{}
+
+// TraceContext returns the W3C traceparent header value for this span, for
+// attaching to an outbound artifact — an event envelope ([17 §3.4]) or an
+// audit record — without that caller importing an OTel type ([25 §4]).
+func (s *span) TraceContext() string {
+	carrier := propagation.MapCarrier{}
+	traceContextPropagator.Inject(s.ctx, carrier)
+	return carrier.Get("traceparent")
 }
 
 func (s *span) SetAttr(key, value string) {

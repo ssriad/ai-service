@@ -15,18 +15,27 @@ package relay
 
 import (
 	"context"
+	"time"
 
 	perr "github.com/airuntime/platform/internal/platform/errors"
 )
 
-// Message is one event to publish. ID is the stable dedup key ([17 §3.6]); the
-// broker uses it to collapse re-publishes after a relay restart.
+// Message is one event to publish — the full envelope ([17 §3.4], [17 I4]).
+// ID is the stable dedup key ([17 §3.6]); the broker uses it to collapse
+// re-publishes after a relay restart.
 type Message struct {
-	ID          string
-	Type        string
-	TenantID    string
-	Correlation string
-	Payload     []byte
+	ID            string
+	Type          string
+	SchemaVersion int
+	TenantID      string
+	RunID         string
+	Correlation   string
+	CausationID   string
+	OccurredAt    time.Time
+	Producer      string
+	TraceContext  string
+	GraphNodeID   string
+	Payload       []byte
 }
 
 // Reader is the outbox side. Unpublished returns rows in append order (oldest

@@ -89,7 +89,15 @@ func New(toolRegistry ToolRegistrySource, validator ArgumentValidator, dispatche
 // InvokeRequest is one capability invocation's input.
 type InvokeRequest struct {
 	CapabilityID capability.ID
-	Arguments    []byte
+	// Descriptor is the SAME capability's descriptor, already resolved by
+	// the caller at Capability Resolution time ([06] stage 5, [09 §3.2]
+	// "capabilityID is the PINNED capability from planning-time Capability
+	// Resolution... Tool Resolution: execution time") — this package does
+	// not re-resolve it. Descriptor.ID() MUST equal CapabilityID; this is
+	// the policy gate's Authorization-stage source of truth ([09 §3.8]
+	// "Verified claims + capability required_scopes").
+	Descriptor capability.Descriptor
+	Arguments  []byte
 	// RemainingCostMicros / RemainingDeadlineMs are the tool-registry
 	// resolution's live-signal inputs ([09 §3.6.1] steps 3-4) — caller
 	// supplied, matching toolreg's own "never reads live state itself"
@@ -117,6 +125,15 @@ type InvokeOutcome struct {
 func (s *Service) Invoke(ctx context.Context, ec *execctx.ExecutionContext, req InvokeRequest) (InvokeOutcome, error) {
 	ctx, span := s.obs.Trace.Start(ctx, ec, "toolexec.Invoke")
 	defer span.End()
+
+	// The policy gate's Authorization stage cannot evaluate required_scopes
+	// against a descriptor that does not match the capability being
+	// invoked — a caller bug, not a tool-level failure, so it fails the
+	// same way every other platform precondition in this method does
+	// ([ADR-0000 P8] fail closed).
+	if req.Descriptor.ID() != req.CapabilityID {
+		return InvokeOutcome{}, perr.New(perr.Invalid, "TOOLEXEC_DESCRIPTOR_MISMATCH")
+	}
 
 	cond := toolreg.RuntimeConditions{RemainingCostMicros: req.RemainingCostMicros, RemainingDeadlineMs: req.RemainingDeadlineMs}
 	resolution := s.toolRegistry.Snapshot().Resolve(req.CapabilityID, cond)
@@ -149,7 +166,7 @@ func (s *Service) Invoke(ctx context.Context, ec *execctx.ExecutionContext, req 
 			s.observeFallback(ctx, ec, t.ID())
 		}
 
-		outcome, dispatched, err := s.attempt(ctx, ec, t, req.Arguments)
+		outcome, dispatched, err := s.attempt(ctx, ec, req.Descriptor, t, req.Arguments)
 		if err != nil {
 			return InvokeOutcome{}, err // platform precondition, not a tool failure
 		}
@@ -188,7 +205,7 @@ func (s *Service) Invoke(ctx context.Context, ec *execctx.ExecutionContext, req 
 // always eligible to try the next candidate regardless of idempotency
 // ([09 §3.10.3] "idempotent: false, failure before dispatch... Yes — no
 // effect occurred").
-func (s *Service) attempt(ctx context.Context, ec *execctx.ExecutionContext, t tool.Tool, arguments []byte) (InvokeOutcome, bool, error) {
+func (s *Service) attempt(ctx context.Context, ec *execctx.ExecutionContext, d capability.Descriptor, t tool.Tool, arguments []byte) (InvokeOutcome, bool, error) {
 	// --- Argument validation ([09 §3.10.1], BEFORE policy) ---
 	validated, err := s.validator.Validate(arguments, t.InputSchema(), t.ValidationRules())
 	if err != nil {
@@ -203,10 +220,13 @@ func (s *Service) attempt(ctx context.Context, ec *execctx.ExecutionContext, t t
 	}
 
 	// --- Policy gate ([09 §3.8], [09 §3.6.1] "validate arguments precedes
-	// policy evaluation") ---
-	decision := policygate.Evaluate(policygate.Input{
-		RequiredScopes: nil, GrantedScopes: ec.Principal().Scopes,
-	})
+	// policy evaluation") --- RequiredScopes and RequiresApproval come from
+	// the capability's OWN declaration ([09 §3.8] "Authorization | Verified
+	// claims + capability required_scopes"), not caller-invented values;
+	// every other stage's live signal (limits, budget, argument safety,
+	// compliance) is not yet wired here — a later increment's concern,
+	// left at its zero-value ("pass") rather than guessed.
+	decision := policygate.Evaluate(policygate.InputFromDescriptorAndTool(d, t, ec.Principal().Scopes))
 	switch decision.Overall() {
 	case policygate.OutcomeDeny:
 		s.observeInvocationFailure(ctx, ec, t.ID(), tool.FailurePolicyDenied)

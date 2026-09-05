@@ -26,8 +26,9 @@ func (noopTracer) Start(ctx context.Context, _ *execctx.ExecutionContext, _ stri
 
 type noopSpan struct{}
 
-func (noopSpan) End()                {}
-func (noopSpan) SetAttr(_, _ string) {}
+func (noopSpan) End()                 {}
+func (noopSpan) SetAttr(_, _ string)  {}
+func (noopSpan) TraceContext() string { return "" }
 
 type noopMeter struct{}
 

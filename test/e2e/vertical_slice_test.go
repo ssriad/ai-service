@@ -9,6 +9,8 @@ package e2e
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"net"
 	"testing"
 	"time"
@@ -39,7 +41,7 @@ func newHarness(t *testing.T) *harness {
 	svc := appconv.New(store, obs.NewNoop())
 
 	g := grpc.NewServer(testInterceptors().ServerOptions()...)
-	grpcapi.NewConversationServer(svc).Register(g)
+	grpcapi.NewConversationServer(svc, memory.NewPlatformAudit(), obs.NewNoop()).Register(g)
 
 	lis := bufconn.Listen(1 << 20)
 	go func() { _ = g.Serve(lis) }()
@@ -60,20 +62,44 @@ func newHarness(t *testing.T) *harness {
 	}
 }
 
-// callCtx builds a call context carrying claims metadata. It is deadline-free by
-// design: some callers wrap it in context.WithTimeout, and one test uses it
-// without a deadline to exercise DEADLINE_REQUIRED ([20 I4]). Callers that need a
+// callCtx builds a call context carrying a claim JWT ([ADR-0045] D1) in the
+// x-airuntime-claims metadata key ([20 §9] — NOT authorization, which [20
+// §9] reserves for the caller's own service identity, a separate mechanism)
+// plus the separate correlation header. It is deadline-free by design: some
+// callers wrap it in context.WithTimeout, and one test uses it without a
+// deadline to exercise DEADLINE_REQUIRED ([20 I4]). Callers that need a
 // successful RPC add a deadline via deadlined() or their own WithTimeout.
+//
+// The harness always runs with AuthConfig{} (unconfigured, testInterceptors)
+// — matching a real deployment before AUTH_JWT_* is set — so the JWT built
+// here is deliberately unsigned; verifyClaims trusts its payload without
+// checking a signature in that mode, the same level of trust this suite
+// exercised before ADR-0045 moved the wire format from individual metadata
+// headers to one signed claim JWT.
 func callCtx(tenant, subject string, scopes ...string) context.Context {
 	pairs := []string{
-		"airuntime-tenant", tenant,
-		"airuntime-subject", subject,
+		"x-airuntime-claims", unverifiedJWT(tenant, subject, scopes),
 		"airuntime-correlation", "corr-abc",
 	}
-	for _, s := range scopes {
-		pairs = append(pairs, "airuntime-scope", s)
-	}
 	return metadata.AppendToOutgoingContext(context.Background(), pairs...)
+}
+
+// unverifiedJWT builds a structurally valid but unsigned claim JWT — three
+// dot-separated segments, the middle one base64url-encoded JSON matching
+// [ADR-0045]'s jwtClaims shape (tenant, sub, scope). The signature segment
+// is empty; it is never checked when AuthConfig is unconfigured.
+func unverifiedJWT(tenant, subject string, scopes []string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payloadBytes, err := json.Marshal(struct {
+		Tenant string   `json:"tenant"`
+		Sub    string   `json:"sub"`
+		Scope  []string `json:"scope"`
+	}{Tenant: tenant, Sub: subject, Scope: scopes})
+	if err != nil {
+		panic(err) // marshalling a fixed struct of strings cannot fail
+	}
+	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	return header + "." + payload + "."
 }
 
 // deadlined wraps a call context with a bounded deadline within the 30s cap, and
@@ -159,9 +185,7 @@ func TestVerticalSlice_MissingTenantRejected(t *testing.T) {
 	h := newHarness(t)
 	defer h.stop()
 
-	base := metadata.AppendToOutgoingContext(context.Background(),
-		"airuntime-subject", "user-3", "airuntime-scope", appconv.ScopeStartConversation)
-	ctx := deadlined(t, base)
+	ctx := deadlined(t, callCtx("", "user-3", appconv.ScopeStartConversation))
 	_, err := h.client.CreateConversation(ctx, &airuntimev1.CreateConversationRequest{
 		Subject: "hi", IdempotencyKey: "idem-3",
 	})

@@ -15,11 +15,13 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/airuntime/platform/internal/app/ports"
+	auditdom "github.com/airuntime/platform/internal/domain/audit"
 	convdom "github.com/airuntime/platform/internal/domain/conversation"
 	execdom "github.com/airuntime/platform/internal/domain/execution"
 	"github.com/airuntime/platform/internal/domain/shared"
@@ -147,6 +149,7 @@ func (t *txScope) Conversations() ports.ConversationStore { return t }
 func (t *txScope) Runs() ports.RunStore                   { return t }
 func (t *txScope) Graph() ports.GraphAppender             { return t }
 func (t *txScope) Events() ports.EventSink                { return t }
+func (t *txScope) Audit() ports.AuditWriter               { return t }
 
 // ConversationStore.
 func (t *txScope) Save(ctx context.Context, ec *execctx.ExecutionContext, c *convdom.Conversation) error {
@@ -258,13 +261,49 @@ func (t *txScope) Append(ctx context.Context, ec *execctx.ExecutionContext, n po
 // EventSink.
 func (t *txScope) Enqueue(ctx context.Context, ec *execctx.ExecutionContext, ev ports.Event) error {
 	_, err := t.tx.Exec(ctx, `
-		INSERT INTO outbox_events (id, tenant_id, type, correlation, payload)
-		VALUES ($1, $2, $3, $4, $5)`,
-		ev.ID, ec.Tenant().String(), ev.Type, ev.Correlation, ev.Payload)
+		INSERT INTO outbox_events
+			(id, tenant_id, type, schema_version, run_id, correlation, causation_id,
+			 occurred_at, producer, trace_context, graph_node_id, payload)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		ev.ID, ec.Tenant().String(), ev.Type, ev.SchemaVersion, nullify(ev.RunID), ev.Correlation,
+		nullify(ev.CausationID), ev.OccurredAt, ev.Producer, nullify(ev.TraceContext), nullify(ev.GraphNodeID), ev.Payload)
 	if err != nil {
 		return perr.New(perr.Unavailable, "OUTBOX_WRITE_FAILED")
 	}
 	return nil
+}
+
+// AuditWriter.
+func (t *txScope) Record(ctx context.Context, ec *execctx.ExecutionContext, r auditdom.Record) error {
+	actor, err := json.Marshal(auditActor{Subject: r.Actor.Subject, AssertedBy: r.Actor.AssertedBy})
+	if err != nil {
+		return perr.New(perr.Internal, "AUDIT_ACTOR_ENCODE_FAILED")
+	}
+	resource, err := json.Marshal(r.Resource)
+	if err != nil {
+		return perr.New(perr.Internal, "AUDIT_RESOURCE_ENCODE_FAILED")
+	}
+	detail, err := json.Marshal(r.Detail)
+	if err != nil {
+		return perr.New(perr.Internal, "AUDIT_DETAIL_ENCODE_FAILED")
+	}
+	_, err = t.tx.Exec(ctx, `
+		INSERT INTO audit_records
+			(id, tenant_id, event_type, actor, decision, resource, detail, run_id, correlation_id, trace_id, occurred_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		r.ID, ec.Tenant().String(), string(r.EventType), actor, string(r.Decision), resource, detail,
+		nullify(r.RunID), nullify(r.CorrelationID), nullify(r.TraceID), r.OccurredAt)
+	if err != nil {
+		return perr.New(perr.Unavailable, "AUDIT_WRITE_FAILED")
+	}
+	return nil
+}
+
+// auditActor is the JSONB shape written for audit_records.actor and
+// platform_audit_records.actor.
+type auditActor struct {
+	Subject    string `json:"subject"`
+	AssertedBy string `json:"asserted_by"`
 }
 
 func deref(s *string) string {

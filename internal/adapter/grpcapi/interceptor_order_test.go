@@ -48,8 +48,9 @@ func (t recTracer) Start(ctx context.Context, _ *execctx.ExecutionContext, _ str
 
 type recSpan struct{}
 
-func (recSpan) End()                {}
-func (recSpan) SetAttr(_, _ string) {}
+func (recSpan) End()                 {}
+func (recSpan) SetAttr(_, _ string)  {}
+func (recSpan) TraceContext() string { return "" }
 
 type recMeter struct{ r *recorder }
 
@@ -58,15 +59,19 @@ func (m recMeter) Observe(string, float64, ...obs.Field) {}
 
 type recLogger struct{ r *recorder }
 
-func (l recLogger) Info(context.Context, *execctx.ExecutionContext, string, ...obs.Field)  { l.r.add("log") }
-func (l recLogger) Error(context.Context, *execctx.ExecutionContext, string, ...obs.Field) { l.r.add("log") }
+func (l recLogger) Info(context.Context, *execctx.ExecutionContext, string, ...obs.Field) {
+	l.r.add("log")
+}
+func (l recLogger) Error(context.Context, *execctx.ExecutionContext, string, ...obs.Field) {
+	l.r.add("log")
+}
 
 func recFacilities(r *recorder) obs.Facilities {
 	return obs.Facilities{Log: recLogger{r}, Trace: recTracer{r}, Meter: recMeter{r}}
 }
 
 func testStack(r *recorder) *Interceptors {
-	return NewInterceptors(recFacilities(r), 30*time.Second, map[string]bool{"/svc/Mutate": true})
+	return NewInterceptors(recFacilities(r), 30*time.Second, map[string]bool{"/svc/Mutate": true}, AuthConfig{})
 }
 
 func deadlinedCtx() (context.Context, context.CancelFunc) {

@@ -1,0 +1,55 @@
+// EventService is a PUBLIC, stable T1 surface ([20 §3.2], [17 Q2]) — the
+// ONLY sanctioned way anything outside the runtime touches the event bus.
+// Direct broker subscription is deliberately not offered: the subject
+// grammar, stream names, consumer groups, and broker identity are all
+// hidden ([20 §3.2]) so JetStream (or any future broker, [17 §7]) stays
+// swappable without breaking a consumer.
+syntax = "proto3";
+
+package airuntime.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/airuntime/platform/gen/go/airuntime/v1;airuntimev1";
+
+service EventService {
+  // Subscribe server-streams platform events to the caller's tenant,
+  // filtered by event type ([20 §3.2] "Filtering: by event type and
+  // resource, never by raw subject"). Delivery is at-least-once with a
+  // resumable cursor — the caller reconnects with from_sequence to resume
+  // without gap or duplication beyond the broker's own dedup window.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+}
+
+message SubscribeRequest {
+  // event_types narrows delivery to these <entity>.<action> types
+  // ([17 §3.3]); empty means every runtime event type this tenant may see.
+  repeated string event_types = 1;
+  // from_sequence resumes from a prior EventEnvelope.sequence the caller
+  // already processed; 0 starts from the beginning of the retained window.
+  int64 from_sequence = 2;
+}
+
+message SubscribeResponse {
+  EventEnvelope event = 1;
+}
+
+// EventEnvelope is the PUBLIC projection of internal/app/ports.Event
+// ([17 §3.4]) onto the wire: identical fields, no internal type exposed
+// directly ([03 §9.1]).
+message EventEnvelope {
+  string event_id = 1;
+  string event_type = 2;
+  int32 schema_version = 3;
+  string run_id = 4;
+  string correlation_id = 5;
+  string causation_id = 6;
+  google.protobuf.Timestamp occurred_at = 7;
+  string producer = 8;
+  string trace_context = 9;
+  string graph_node_id = 10;
+  bytes payload = 11;
+  // sequence is this delivery's position for THIS subscription's resumable
+  // cursor — pass back as from_sequence to resume after a reconnect.
+  int64 sequence = 12;
+}

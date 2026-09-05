@@ -107,7 +107,7 @@ func TestRelay_AtLeastOnceDeliversEveryEventInOrder(t *testing.T) {
 	cons, err := js.CreateOrUpdateConsumer(ctx, busjs.StreamName, jetstream.ConsumerConfig{
 		Durable:       "recovery_test",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-		FilterSubject: busjs.SubjectPrefix + ".>",
+		FilterSubject: busjs.SubjectStreamPattern,
 	})
 	if err != nil {
 		t.Fatalf("consumer: %v", err)
@@ -141,7 +141,11 @@ func TestRelay_AtLeastOnceDeliversEveryEventInOrder(t *testing.T) {
 		t.Fatalf("fetch: %v", err)
 	}
 	for m := range msgs.Messages() {
-		received = append(received, string(m.Data()))
+		env, err := busjs.DecodeEnvelope(m.Data())
+		if err != nil {
+			t.Fatalf("decode envelope: %v", err)
+		}
+		received = append(received, string(env.Payload))
 		_ = m.Ack()
 	}
 	if len(received) != total {

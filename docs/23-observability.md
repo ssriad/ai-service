@@ -298,6 +298,8 @@ Distinct from logs in retention, completeness, access, and immutability.
 | Access | Separately authorized; **access to audit is itself audited** |
 | Completeness | A gap is a defect, not a tuning parameter |
 
+Two rows above — plugin admission/quarantine/removal, and a denial where auth fails before any tenant claim resolves — have no tenant to attach the record to. Those are recorded in a sibling, tenant-less table (`platform_audit_records`, [A5 §4.8b]) rather than the tenant-scoped `audit_records`; both satisfy the same completeness guarantee ([ADR-0043]).
+
 **Denials are as important as approvals.** A pattern of denials is an attack indicator ([02 §3.5]), and an audit trail recording only successes cannot show an attempted breach.
 
 ### 3.9 Cost tracking
@@ -650,10 +652,8 @@ Every component in [01 §3.5] carries obligations. Grouped, with the specific re
 | Q2 | Where do per-tenant analytics live — an OLAP store fed from events, or on-demand aggregation? On-demand is simpler; OLAP scales better | Determines whether per-tenant reporting is a feature or a query someone runs | Platform | Before P2; relates to [17 Q2] |
 | ~~Q3~~ | ~~How is the diagnostic surface exposed?~~ | — | ✅ **Resolved in [20 §3.1]: a public `DiagnosticsService` in `airuntime.v1`, T1.** An operator console consumes the same API, so [04 §3.8]'s empty internal surface stays true |
 | Q4 | What retention applies to Zone 3 when a tenant opts in? Short is safer; too short defeats the purpose | Balance between debuggability and breach exposure | Platform + [18] | [18], before P2 |
-| Q5 | Should content hashes (§3.14.1) use a tenant-specific salt? Unsalted hashes allow cross-tenant correlation of identical prompts | An unsalted hash is a weak cross-tenant identifier | Platform + [18] | **[18], before P1** |
+| ~~Q5~~ | ~~Should content hashes (§3.14.1) use a tenant-specific salt?~~ | — | ✅ **Resolved 2026-08-21 — yes, in [18 §8 Q1].** `internal/platform/contenthash.Digest`, tenant-id-derived HMAC-SHA256 salt |
 | Q6 | Is sampled recall evaluation (§3.11) affordable at production volume? It requires exact search per sample ([13 §3.14]) | Too expensive means the metric is not collected, and ANN degradation stays invisible | Platform | Measured in P2 |
-
-**Q5 has a real, if narrow, privacy consequence** and is cheap to get right at the start: an unsalted content hash lets someone with Zone 2 access across tenants determine that two tenants sent identical prompts. Salting per tenant removes that at the cost of losing cross-tenant deduplication analysis, which is not a use case we need.
 
 ---
 

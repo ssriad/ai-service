@@ -6,6 +6,7 @@ import (
 
 	"github.com/airuntime/platform/internal/app/ports"
 	apptoolexec "github.com/airuntime/platform/internal/app/toolexec"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capability"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/execution"
@@ -27,8 +28,9 @@ import (
 // the layer boundary a real store adapter would.
 
 type fakeUnitOfWork struct {
-	nodesByRun map[string][]execution.Node
-	seq        map[string]int64
+	nodesByRun   map[string][]execution.Node
+	seq          map[string]int64
+	auditRecords []audit.Record
 }
 
 func newFakeUnitOfWork() *fakeUnitOfWork {
@@ -49,6 +51,14 @@ func (t *fakeTx) Conversations() ports.ConversationStore { return nil }
 func (t *fakeTx) Runs() ports.RunStore                   { return fakeRunStore{t.uow} }
 func (t *fakeTx) Graph() ports.GraphAppender             { return fakeGraphAppender{t.uow} }
 func (t *fakeTx) Events() ports.EventSink                { return nil }
+func (t *fakeTx) Audit() ports.AuditWriter               { return fakeAuditWriter{t.uow} }
+
+type fakeAuditWriter struct{ uow *fakeUnitOfWork }
+
+func (w fakeAuditWriter) Record(ctx context.Context, ec *execctx.ExecutionContext, r audit.Record) error {
+	w.uow.auditRecords = append(w.uow.auditRecords, r)
+	return nil
+}
 
 type fakeRunStore struct{ uow *fakeUnitOfWork }
 
@@ -160,13 +170,13 @@ func TestNew_RequiresEveryDependency(t *testing.T) {
 	reg := fakeRegistry{}
 	tools := &fakeTools{}
 
-	if _, err := New(nil, reg, tools, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_UOW_REQUIRED" {
+	if _, err := New(nil, reg, tools, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_UOW_REQUIRED" {
 		t.Fatalf("expected uow-required, got %v", err)
 	}
-	if _, err := New(st, nil, tools, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_REGISTRY_REQUIRED" {
+	if _, err := New(st, nil, tools, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_REGISTRY_REQUIRED" {
 		t.Fatalf("expected registry-required, got %v", err)
 	}
-	if _, err := New(st, reg, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_TOOLS_REQUIRED" {
+	if _, err := New(st, reg, nil, nil, obs.NewNoop()); err == nil || perr.AsError(err).Code() != "ORCHESTRATOR_TOOLS_REQUIRED" {
 		t.Fatalf("expected tools-required, got %v", err)
 	}
 }
@@ -176,11 +186,20 @@ func TestNew_RequiresEveryDependency(t *testing.T) {
 func TestStartRun_RequiresScope(t *testing.T) {
 	st := newFakeUnitOfWork()
 	reg, _ := capreg.NewRegistry(nil)
-	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, nil, obs.NewNoop())
 
 	_, err := svc.StartRun(context.Background(), ecWithScope(t), validRequest())
 	if err == nil || perr.AsError(err).Code() != "SCOPE_REQUIRED" {
 		t.Fatalf("expected SCOPE_REQUIRED, got %v", err)
+	}
+
+	// [23 §3.8]/[18 I15]: denials MUST be audited as completely as approvals,
+	// even one that occurs before StartRun opens its own transaction.
+	if len(st.auditRecords) != 1 {
+		t.Fatalf("expected exactly 1 audit record for the scope denial, got %+v", st.auditRecords)
+	}
+	if st.auditRecords[0].EventType != audit.EventAuthDecision || st.auditRecords[0].Decision != audit.Deny {
+		t.Fatalf("expected a Deny auth_decision record, got %+v", st.auditRecords[0])
 	}
 }
 
@@ -189,7 +208,7 @@ func TestStartRun_RequiresScope(t *testing.T) {
 func TestStartRun_RequiresIntent(t *testing.T) {
 	st := newFakeUnitOfWork()
 	reg, _ := capreg.NewRegistry(nil)
-	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, nil, obs.NewNoop())
 
 	req := validRequest()
 	req.Intent = ""
@@ -202,7 +221,7 @@ func TestStartRun_RequiresIntent(t *testing.T) {
 func TestStartRun_RequiresRequirementKind(t *testing.T) {
 	st := newFakeUnitOfWork()
 	reg, _ := capreg.NewRegistry(nil)
-	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, &fakeTools{}, nil, obs.NewNoop())
 
 	req := validRequest()
 	req.RequirementKind = ""
@@ -221,7 +240,7 @@ func TestStartRun_ValidRequestDispatchesAndRecordsTheGraph(t *testing.T) {
 	tools := &fakeTools{outcome: apptoolexec.InvokeOutcome{
 		Result: mustResult(t, "crm.send_email", []byte(`{"sent":true}`)),
 	}}
-	svc, err := New(st, fakeRegistry{reg}, tools, obs.NewNoop())
+	svc, err := New(st, fakeRegistry{reg}, tools, nil, obs.NewNoop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,13 +273,30 @@ func TestStartRun_ValidRequestDispatchesAndRecordsTheGraph(t *testing.T) {
 	if !sawOutcome {
 		t.Fatal("expected a terminal Outcome node to be recorded")
 	}
+
+	// [23 §3.8]: capability resolution and every invocation, Always.
+	var sawCapAllow, sawInvokeAllow bool
+	for _, r := range st.auditRecords {
+		if r.EventType == audit.EventCapabilityResolution && r.Decision == audit.Allow {
+			sawCapAllow = true
+		}
+		if r.EventType == audit.EventInvocation && r.Decision == audit.Allow {
+			sawInvokeAllow = true
+		}
+	}
+	if !sawCapAllow {
+		t.Fatalf("expected an Allow capability_resolution audit record, got %+v", st.auditRecords)
+	}
+	if !sawInvokeAllow {
+		t.Fatalf("expected an Allow invocation audit record, got %+v", st.auditRecords)
+	}
 }
 
 func TestStartRun_NoCapabilityIsARejectionNotAnError(t *testing.T) {
 	st := newFakeUnitOfWork()
 	reg, _ := capreg.NewRegistry(nil) // empty registry: nothing can satisfy the requirement
 	tools := &fakeTools{}
-	svc, _ := New(st, fakeRegistry{reg}, tools, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, tools, nil, obs.NewNoop())
 
 	ec := ecWithScope(t, ScopeStartRun)
 	out, err := svc.StartRun(context.Background(), ec, validRequest())
@@ -281,6 +317,13 @@ func TestStartRun_NoCapabilityIsARejectionNotAnError(t *testing.T) {
 	if len(nodes) == 0 {
 		t.Fatal("expected the rejected run to still have recorded nodes (request normalization, planning, capability decision, outcome)")
 	}
+
+	if len(st.auditRecords) != 1 {
+		t.Fatalf("expected exactly 1 audit record for the capability-resolution denial, got %+v", st.auditRecords)
+	}
+	if st.auditRecords[0].EventType != audit.EventCapabilityResolution || st.auditRecords[0].Decision != audit.Deny {
+		t.Fatalf("expected a Deny capability_resolution record, got %+v", st.auditRecords[0])
+	}
 }
 
 func TestStartRun_ToolFailurePropagatesAsResultNotError(t *testing.T) {
@@ -290,7 +333,7 @@ func TestStartRun_ToolFailurePropagatesAsResultNotError(t *testing.T) {
 	tools := &fakeTools{outcome: apptoolexec.InvokeOutcome{
 		Failed: true, Failure: tool.Failure{Category: "timeout"},
 	}}
-	svc, _ := New(st, fakeRegistry{reg}, tools, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, tools, nil, obs.NewNoop())
 
 	ec := ecWithScope(t, ScopeStartRun)
 	out, err := svc.StartRun(context.Background(), ec, validRequest())
@@ -310,7 +353,7 @@ func TestStartRun_ToolInvokerErrorPropagates(t *testing.T) {
 	v := activeVersionWithCap(t, "crm.send_email")
 	reg, _ := capreg.NewRegistry([]capreg.PluginVersion{v})
 	tools := &fakeTools{err: perr.New(perr.Unavailable, "PLUGINDISPATCHER_INSTANCE_NOT_CONNECTED")}
-	svc, _ := New(st, fakeRegistry{reg}, tools, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, tools, nil, obs.NewNoop())
 
 	_, err := svc.StartRun(context.Background(), ecWithScope(t, ScopeStartRun), validRequest())
 	if err == nil || perr.AsError(err).Code() != "PLUGINDISPATCHER_INSTANCE_NOT_CONNECTED" {
@@ -327,7 +370,7 @@ func TestStartRun_TenantPreferenceHonoredAtPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	tools := &fakeTools{outcome: apptoolexec.InvokeOutcome{Result: mustResult(t, "shared.cap", nil)}}
-	svc, _ := New(st, fakeRegistry{reg}, tools, obs.NewNoop())
+	svc, _ := New(st, fakeRegistry{reg}, tools, nil, obs.NewNoop())
 
 	req := validRequest()
 	req.RequirementKind = capability.KindTool
