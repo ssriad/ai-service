@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,12 +13,15 @@ import (
 	"github.com/airuntime/platform/internal/platform/execctx"
 )
 
-// WorkflowReader implements workflowexec.InstanceReader and
-// workflowexec.DefinitionReader — tenant-scoped, RLS-bound reads (the
-// airuntime_app pool, [A5]), unlike WorkflowTaskReader's own
-// deliberately cross-tenant BYPASSRLS pool. The executor already knows
-// which tenant's instance it is resuming ([07 §3.9.4]) before either
-// method is called, matching Store.History/RunPrincipal's own reasoning.
+// WorkflowReader implements workflowexec.DefinitionReader and
+// workflowexec.WaitReader — tenant-scoped, RLS-bound reads (the
+// airuntime_app pool, [A5]), unlike WorkflowTaskReader's own deliberately
+// cross-tenant BYPASSRLS pool. Both are called only AFTER the executor
+// already knows which tenant's instance it is resuming (via
+// InstanceLookup below), matching Store.History/RunPrincipal's own
+// reasoning. workflowexec.InstanceReader is deliberately NOT implemented
+// here — see InstanceLookup's own doc comment for why that ONE lookup
+// cannot be RLS-scoped.
 type WorkflowReader struct {
 	pool *pgxpool.Pool
 }
@@ -25,41 +29,6 @@ type WorkflowReader struct {
 // NewWorkflowReader wraps an airuntime_app pool.
 func NewWorkflowReader(pool *pgxpool.Pool) *WorkflowReader {
 	return &WorkflowReader{pool: pool}
-}
-
-// Instance reads a workflow instance's own durable metadata
-// (workflow_instances, [A5 §4.5]) — tenant, originating run, and pinned
-// definition.
-func (r *WorkflowReader) Instance(ctx context.Context, ec *execctx.ExecutionContext, instanceID string) (workflowexec.InstanceInfo, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return workflowexec.InstanceInfo{}, perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := bindTenant(ctx, tx, ec); err != nil {
-		return workflowexec.InstanceInfo{}, err
-	}
-
-	var tenantID string
-	var originatingRunID, definitionID *string
-	err = tx.QueryRow(ctx,
-		`SELECT tenant_id, originating_run_id, definition_id FROM workflow_instances WHERE id = $1`, instanceID).
-		Scan(&tenantID, &originatingRunID, &definitionID)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return workflowexec.InstanceInfo{}, perr.New(perr.NotFound, "WORKFLOW_INSTANCE_NOT_FOUND")
-		}
-		return workflowexec.InstanceInfo{}, perr.New(perr.Unavailable, "WORKFLOW_INSTANCE_READ_FAILED")
-	}
-	if originatingRunID == nil {
-		return workflowexec.InstanceInfo{}, perr.New(perr.DataLoss, "WORKFLOW_INSTANCE_ORIGINATING_RUN_NOT_RECORDED")
-	}
-	if definitionID == nil {
-		return workflowexec.InstanceInfo{}, perr.New(perr.DataLoss, "WORKFLOW_INSTANCE_DEFINITION_NOT_RECORDED")
-	}
-	return workflowexec.InstanceInfo{
-		TenantID: tenantID, OriginatingRunID: *originatingRunID, DefinitionID: *definitionID,
-	}, nil
 }
 
 // Definition reads a workflow definition's stored graph
@@ -87,5 +56,40 @@ func (r *WorkflowReader) Definition(ctx context.Context, ec *execctx.ExecutionCo
 	return workflow.DecodeDefinition(graph)
 }
 
-var _ workflowexec.InstanceReader = (*WorkflowReader)(nil)
+// Wait reads a node's registered wait (workflow_waits, migration 0012).
+func (r *WorkflowReader) Wait(ctx context.Context, ec *execctx.ExecutionContext, instanceID, nodeID string) (workflowexec.WaitInfo, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return workflowexec.WaitInfo{}, perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := bindTenant(ctx, tx, ec); err != nil {
+		return workflowexec.WaitInfo{}, err
+	}
+
+	var kind string
+	var correlationKey *string
+	var fireAt *time.Time
+	var detail []byte
+	var resolvedAt *time.Time
+	err = tx.QueryRow(ctx,
+		`SELECT kind, correlation_key, fire_at, detail, resolved_at FROM workflow_waits WHERE instance_id = $1 AND node_id = $2`,
+		instanceID, nodeID).Scan(&kind, &correlationKey, &fireAt, &detail, &resolvedAt)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return workflowexec.WaitInfo{}, perr.New(perr.NotFound, "WORKFLOW_WAIT_NOT_FOUND")
+		}
+		return workflowexec.WaitInfo{}, perr.New(perr.Unavailable, "WORKFLOW_WAIT_READ_FAILED")
+	}
+	info := workflowexec.WaitInfo{Kind: kind, Detail: detail, Resolved: resolvedAt != nil}
+	if correlationKey != nil {
+		info.CorrelationKey = *correlationKey
+	}
+	if fireAt != nil {
+		info.FireAt = *fireAt
+	}
+	return info, nil
+}
+
 var _ workflowexec.DefinitionReader = (*WorkflowReader)(nil)
+var _ workflowexec.WaitReader = (*WorkflowReader)(nil)

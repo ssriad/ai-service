@@ -1,10 +1,11 @@
-// workflow_reader_test is the integration-level proof of Increment 8's
-// two new read ports (workflowexec.InstanceReader,
-// workflowexec.DefinitionReader): WorkflowReader reads workflow_instances
-// and workflow_definitions.graph back through real RLS-bound Postgres,
-// including DecodeDefinition's re-validation of a stored graph. Set
-// AIRUNTIME_PG_DSN, same hermetic-skip discipline as every other test in
-// this package.
+// workflow_reader_test is the integration-level proof of
+// workflowexec.DefinitionReader (WorkflowReader.Definition, RLS-scoped)
+// and workflowexec.InstanceReader (InstanceLookup, deliberately
+// cross-tenant BYPASSRLS — see its own doc comment) against real
+// Postgres, including DecodeDefinition's re-validation of a stored
+// graph. Set AIRUNTIME_PG_DSN (airuntime_app role) and RELAY_DATABASE_URL
+// (airuntime_relay role, migration 0013 applied), same hermetic-skip
+// discipline as every other test in this package.
 package integration
 
 import (
@@ -25,8 +26,9 @@ import (
 
 func TestWorkflowReader_RoundTripsAgainstRealPostgres(t *testing.T) {
 	dsn := os.Getenv("AIRUNTIME_PG_DSN")
-	if dsn == "" {
-		t.Skip("AIRUNTIME_PG_DSN not set; run under `make dev-up`")
+	relayDSN := os.Getenv("RELAY_DATABASE_URL")
+	if dsn == "" || relayDSN == "" {
+		t.Skip("AIRUNTIME_PG_DSN and RELAY_DATABASE_URL not set; run under `make dev-up`")
 	}
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
@@ -34,13 +36,24 @@ func TestWorkflowReader_RoundTripsAgainstRealPostgres(t *testing.T) {
 		t.Fatalf("pool: %v", err)
 	}
 	defer pool.Close()
+	relayPool, err := pgxpool.New(ctx, relayDSN)
+	if err != nil {
+		t.Fatalf("relay pool: %v", err)
+	}
+	defer relayPool.Close()
 
 	reader := postgres.NewWorkflowReader(pool)
+	instances := postgres.NewInstanceLookup(relayPool)
 	tenant := "tnt_wfreader_" + ids.New("t")
 	ec, err := execctx.Root(execctx.Config{Tenant: shared.TenantID(tenant), Correlation: "c1"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// InstanceLookup is deliberately cross-tenant/BYPASSRLS — its own
+	// calls below pass a tenant-less bootstrap context, exactly as
+	// workflowexec.Service's real entry points do (the tenant is not yet
+	// known at this lookup).
+	bootstrapEC := execctx.System(execctx.Config{})
 
 	// Build and encode a real Definition through the validating
 	// constructors, exactly as a definition-authoring caller would.
@@ -96,7 +109,7 @@ func TestWorkflowReader_RoundTripsAgainstRealPostgres(t *testing.T) {
 		t.Fatalf("seed tx commit: %v", err)
 	}
 
-	info, err := reader.Instance(ctx, ec, instanceID)
+	info, err := instances.Instance(ctx, bootstrapEC, instanceID)
 	if err != nil {
 		t.Fatalf("Instance: %v", err)
 	}
@@ -131,23 +144,18 @@ func TestWorkflowReader_RoundTripsAgainstRealPostgres(t *testing.T) {
 	if err := seedTx2.Commit(ctx); err != nil {
 		t.Fatalf("seed2 tx commit: %v", err)
 	}
-	_, err = reader.Instance(ctx, ec, nullInstanceID)
+	_, err = instances.Instance(ctx, bootstrapEC, nullInstanceID)
 	if err == nil || perr.AsError(err).Code() != "WORKFLOW_INSTANCE_ORIGINATING_RUN_NOT_RECORDED" {
 		t.Fatalf("expected WORKFLOW_INSTANCE_ORIGINATING_RUN_NOT_RECORDED, got %v", err)
 	}
 
-	// Cleanup — same tenant-bound transaction discipline as the seeding
-	// above; an unbound DELETE would match zero rows under RLS, not
-	// actually clean up.
-	cleanupTx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("cleanup tx begin: %v", err)
-	}
-	if _, err := cleanupTx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant); err != nil {
-		t.Fatalf("cleanup tenant bind: %v", err)
-	}
-	_, _ = cleanupTx.Exec(ctx, `DELETE FROM workflow_instances WHERE tenant_id = $1`, tenant)
-	_, _ = cleanupTx.Exec(ctx, `DELETE FROM runs WHERE tenant_id = $1`, tenant)
-	_, _ = cleanupTx.Exec(ctx, `DELETE FROM workflow_definitions WHERE tenant_id = $1`, tenant)
-	_ = cleanupTx.Commit(ctx)
+	// No cleanup DELETE here: workflow_instances, runs, and
+	// workflow_definitions grant airuntime_app no DELETE at all
+	// (confirmed via \dp against the real schema — only
+	// airuntime_migrate has it), so a DELETE attempt would fail with
+	// "permission denied," abort the transaction, and silently no-op
+	// every statement after it. Every ID here is freshly generated
+	// (ids.New) per run, so leftover rows across runs are harmless test
+	// residue — the same append-only acceptance execution_graph_nodes
+	// already has, since no test in this package cleans that up either.
 }

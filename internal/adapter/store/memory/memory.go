@@ -36,6 +36,10 @@ type outboxRow struct {
 	seq       int64 // global append order, for deterministic relay ordering
 }
 
+// waitKey scopes a workflow wait row, mirroring runKey/convKey's own
+// tenant-partitioning pattern.
+type waitKey struct{ instanceID, nodeID string }
+
 // Store is a tenant-partitioned in-memory backing for the ports.
 type Store struct {
 	mu            sync.Mutex
@@ -48,6 +52,9 @@ type Store struct {
 	outboxSeq     int64
 	auditRecords  []audit.Record
 	observers     []ports.GraphCommitObserver
+	workflowTasks []ports.WorkflowTask
+	workflowWaits map[waitKey]ports.WorkflowWait
+	waitResolved  map[waitKey]bool
 }
 
 // New returns an empty Store. Optional GraphCommitObservers are notified, after
@@ -60,6 +67,8 @@ func New(observers ...ports.GraphCommitObserver) *Store {
 		instHistSeq:   make(map[string]int64),
 		runPrincipals: make(map[runKey]shared.Principal),
 		observers:     observers,
+		workflowWaits: make(map[waitKey]ports.WorkflowWait),
+		waitResolved:  make(map[waitKey]bool),
 	}
 }
 
@@ -186,6 +195,9 @@ type txn struct {
 	stagedEvents     []ports.Event
 	stagedAudit      []audit.Record
 	stagedPrincipals map[runKey]shared.Principal
+	stagedTasks      []ports.WorkflowTask
+	stagedWaits      map[waitKey]ports.WorkflowWait
+	stagedResolved   map[waitKey]bool
 	// local sequence allocation, seeded from committed state at first use.
 	graphSeq map[string]int64
 	histSeq  map[string]int64
@@ -211,14 +223,73 @@ func (t *txn) commit() {
 	for k, v := range t.stagedPrincipals {
 		s.runPrincipals[k] = v
 	}
+	s.workflowTasks = append(s.workflowTasks, t.stagedTasks...)
+	for k, v := range t.stagedWaits {
+		s.workflowWaits[k] = v
+	}
+	for k, v := range t.stagedResolved {
+		s.waitResolved[k] = v
+	}
 }
 
 // Tx accessors.
-func (t *txn) Conversations() ports.ConversationStore { return t }
-func (t *txn) Runs() ports.RunStore                   { return t }
-func (t *txn) Graph() ports.GraphAppender             { return t }
-func (t *txn) Events() ports.EventSink                { return t }
-func (t *txn) Audit() ports.AuditWriter               { return t }
+func (t *txn) Conversations() ports.ConversationStore  { return t }
+func (t *txn) Runs() ports.RunStore                    { return t }
+func (t *txn) Graph() ports.GraphAppender              { return t }
+func (t *txn) Events() ports.EventSink                 { return t }
+func (t *txn) Audit() ports.AuditWriter                { return t }
+func (t *txn) WorkflowTasks() ports.WorkflowTaskWriter { return t }
+func (t *txn) WorkflowWaits() ports.WorkflowWaitWriter { return t }
+
+// WorkflowTaskWriter.
+func (t *txn) EnqueueTask(ctx context.Context, ec *execctx.ExecutionContext, task ports.WorkflowTask) error {
+	t.stagedTasks = append(t.stagedTasks, task)
+	return nil
+}
+
+// WorkflowWaitWriter.
+func (t *txn) Register(ctx context.Context, ec *execctx.ExecutionContext, w ports.WorkflowWait) error {
+	if t.stagedWaits == nil {
+		t.stagedWaits = make(map[waitKey]ports.WorkflowWait)
+	}
+	t.stagedWaits[waitKey{instanceID: w.InstanceID, nodeID: w.NodeID}] = w
+	return nil
+}
+
+// Resolve claims a still-pending wait — checking staged-over-committed
+// resolution state, mirroring Append's own graphSeq/histSeq lookup
+// pattern, so a wait registered AND resolved within the same transaction
+// (unusual, but not structurally prevented) and a wait resolved against
+// an already-committed registration both behave correctly.
+func (t *txn) Resolve(ctx context.Context, ec *execctx.ExecutionContext, instanceID, nodeID string, detail []byte) error {
+	key := waitKey{instanceID: instanceID, nodeID: nodeID}
+	alreadyResolved := t.stagedResolved[key]
+	if !alreadyResolved {
+		alreadyResolved = t.parent.waitResolved[key]
+	}
+	if alreadyResolved {
+		return perr.New(perr.FailedPrecondition, "WORKFLOW_WAIT_ALREADY_RESOLVED_OR_NOT_FOUND",
+			perr.I("instance_id", instanceID), perr.I("node_id", nodeID))
+	}
+	if t.stagedResolved == nil {
+		t.stagedResolved = make(map[waitKey]bool)
+	}
+	t.stagedResolved[key] = true
+	if w, ok := t.stagedWaits[key]; ok {
+		w.Detail = detail
+		t.stagedWaits[key] = w
+	} else if w, ok := t.parent.workflowWaits[key]; ok {
+		w.Detail = detail
+		if t.stagedWaits == nil {
+			t.stagedWaits = make(map[waitKey]ports.WorkflowWait)
+		}
+		t.stagedWaits[key] = w
+	} else {
+		return perr.New(perr.FailedPrecondition, "WORKFLOW_WAIT_ALREADY_RESOLVED_OR_NOT_FOUND",
+			perr.I("instance_id", instanceID), perr.I("node_id", nodeID))
+	}
+	return nil
+}
 
 // ConversationStore.
 func (t *txn) Save(ctx context.Context, ec *execctx.ExecutionContext, c *conversation.Conversation) error {

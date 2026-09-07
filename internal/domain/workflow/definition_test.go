@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/airuntime/platform/internal/domain/capability"
+	"github.com/airuntime/platform/internal/domain/tool"
 	perr "github.com/airuntime/platform/internal/platform/errors"
 )
 
@@ -19,6 +20,8 @@ func validNode(t *testing.T, id NodeID, typ NodeType) Node {
 		cfg.TimerMaxHorizonMs = 60_000
 	case NodeCapability:
 		cfg.CapabilityKind = capability.KindTool
+	case NodeWaitApproval, NodeWaitEvent:
+		cfg.Timeout = tool.TimeoutPolicy{DefaultMillis: 86_400_000}
 	}
 	n, err := NewNode(cfg)
 	if err != nil {
@@ -168,6 +171,25 @@ func TestNewNode_TimerWithoutHorizonIsRejected(t *testing.T) {
 	if err == nil || perr.AsError(err).Code() != "WORKFLOW_NODE_TIMER_HORIZON_REQUIRED" {
 		t.Fatalf("expected WORKFLOW_NODE_TIMER_HORIZON_REQUIRED, got %v", err)
 	}
+}
+
+func TestNewNode_WaitApprovalWithoutTimeoutIsRejected(t *testing.T) {
+	_, err := NewNode(NodeConfig{ID: "n1", Type: NodeWaitApproval, OnFailure: OnFailurePolicy{Action: OnFailureFail}})
+	if err == nil || perr.AsError(err).Code() != "WORKFLOW_NODE_WAIT_TIMEOUT_REQUIRED" {
+		t.Fatalf("expected WORKFLOW_NODE_WAIT_TIMEOUT_REQUIRED, got %v", err)
+	}
+}
+
+func TestNewNode_WaitEventWithoutTimeoutIsRejected(t *testing.T) {
+	_, err := NewNode(NodeConfig{ID: "n1", Type: NodeWaitEvent, OnFailure: OnFailurePolicy{Action: OnFailureFail}})
+	if err == nil || perr.AsError(err).Code() != "WORKFLOW_NODE_WAIT_TIMEOUT_REQUIRED" {
+		t.Fatalf("expected WORKFLOW_NODE_WAIT_TIMEOUT_REQUIRED, got %v", err)
+	}
+}
+
+func TestNewNode_WaitApprovalWithTimeoutSucceeds(t *testing.T) {
+	validNode(t, "n1", NodeWaitApproval)
+	validNode(t, "n1", NodeWaitEvent)
 }
 
 func TestNewNode_CapabilityWithoutKindIsRejected(t *testing.T) {

@@ -34,8 +34,16 @@ func NewWorkflowTaskReader(pool *pgxpool.Pool) *WorkflowTaskReader {
 }
 
 // Unpublished returns workflow_tasks rows in state='ready' with no lease
-// yet, oldest-visible first, up to limit — the dispatch candidates for
-// this cycle. Mirrors RelayReader.Unpublished's shape exactly.
+// yet AND whose visible_at has already passed, oldest-visible first, up to
+// limit — the dispatch candidates for this cycle. The visible_at <= now()
+// filter is what makes visible_at meaningful at all: a `timer` node
+// ([07 §3.12]) resumes by inserting a row with visible_at set to its fire
+// instant, and without this filter that row would be dispatched on the
+// relay's very next cycle regardless of how far in the future it is
+// scheduled — the column's own migration comment ("timers [07 §3.12]")
+// names exactly this use, so a reader that ignores it would silently
+// defeat the one feature it exists for. Mirrors RelayReader.Unpublished's
+// shape exactly, plus this one additional predicate.
 func (r *WorkflowTaskReader) Unpublished(ctx context.Context, limit int) ([]relay.Message, error) {
 	if limit <= 0 {
 		limit = 100
@@ -43,7 +51,7 @@ func (r *WorkflowTaskReader) Unpublished(ctx context.Context, limit int) ([]rela
 	rows, err := r.pool.Query(ctx, `
 		SELECT id, tenant_id, instance_id, node_id, attempt
 		FROM workflow_tasks
-		WHERE state = 'ready' AND lease_owner IS NULL
+		WHERE state = 'ready' AND lease_owner IS NULL AND visible_at <= now()
 		ORDER BY visible_at ASC
 		LIMIT $1`, limit)
 	if err != nil {

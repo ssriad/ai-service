@@ -31,6 +31,17 @@ type deploymentConfig struct {
 	store       string // "postgres" | "memory"
 	databaseURL string
 
+	// relayDatabaseURL, when set, authenticates as airuntime_relay
+	// (BYPASSRLS) — the SAME env var and role cmd/relay itself requires.
+	// Its one consumer here is the timer poller ([07 §3.12] "Durable
+	// timer... fires at least once"): finding every tenant's fired timers
+	// in one poll needs a cross-tenant read, which the ordinary
+	// airuntime_app pool (databaseURL) cannot honestly provide. Empty
+	// means the poller does not start — "absence, not a disabled flag,"
+	// the same discipline natsURL below already follows; a deployment
+	// with no durable-timer workflows simply omits it.
+	relayDatabaseURL string
+
 	redisURL string
 
 	// natsURL is JetStream's connection string — the bus M4's plugin host
@@ -340,6 +351,7 @@ func loadConfig() (deploymentConfig, []error) {
 
 	cfg.redisURL = os.Getenv("REDIS_URL")
 	cfg.natsURL = os.Getenv("NATS_URL")
+	cfg.relayDatabaseURL = os.Getenv("RELAY_DATABASE_URL")
 
 	cfg.otel = otelConfig{
 		enabled:            boolVar("OTEL_ENABLED", false),

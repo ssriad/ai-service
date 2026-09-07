@@ -307,6 +307,21 @@ func NewNode(cfg NodeConfig) (Node, error) {
 	if cfg.Type == NodeCapability && cfg.CapabilityKind == "" {
 		return Node{}, perr.New(perr.Invalid, "WORKFLOW_NODE_CAPABILITY_KIND_REQUIRED", perr.P("node_id", string(cfg.ID)))
 	}
+	// [07 §3.12] "Timers are bounded by a maximum horizon" extends to
+	// every wait kind, not just `timer` explicitly — [07 §3.10.3]'s own
+	// table lists "Per wait: Timer, event, and approval waits each have
+	// their own [timeout]" as a distinct bound from the per-node/per-
+	// instance ones, and [ADR-0000 P6] "everything bounded" means an
+	// unbounded wait_approval/wait_event is exactly the unbounded-bill/
+	// unbounded-suspension case that invariant exists to prevent. Reuses
+	// the same Timeout().DefaultMillis field every node already declares
+	// ([07 §3.4] "Inherited if unset" — this package does not invent a
+	// SEPARATE wait-specific timeout field), rather than a NodeTimer-only
+	// dedicated field, since [09 §3.9.1]'s own default (24h) is a
+	// data-fed policy-inheritance value this pure package never computes.
+	if (cfg.Type == NodeWaitApproval || cfg.Type == NodeWaitEvent) && cfg.Timeout.DefaultMillis <= 0 {
+		return Node{}, perr.New(perr.Invalid, "WORKFLOW_NODE_WAIT_TIMEOUT_REQUIRED", perr.P("node_id", string(cfg.ID)))
+	}
 
 	return Node{
 		id: cfg.ID, typ: cfg.Type,

@@ -1,0 +1,21 @@
+-- 0013_workflow_instances_relay_grant.sql
+-- Fixes a real, previously-undiscovered gap: workflowexec.Service's
+-- entry points (ExecuteTask, AdvanceInstance, ResumeApproval/Event/Timer)
+-- all look up a workflow instance's tenant_id/originating_run_id/
+-- definition_id BEFORE the tenant is known — the caller (a JetStream
+-- consumer, a resume RPC, a timer poller) only has an instance id, never
+-- a tenant claim, exactly the same "tenant genuinely isn't known yet"
+-- situation WorkflowTaskReader (migration 0011's own grant) already
+-- solves for workflow_tasks. Running the suspend/resume path against
+-- REAL Postgres RLS (not fakes) surfaced this: with no tenant bound,
+-- app_current_tenant() is empty and the row is correctly, silently
+-- invisible under RLS — the lookup can never succeed as an RLS-scoped
+-- read. This grant lets the SAME airuntime_relay role WorkflowTaskReader
+-- already uses read workflow_instances across every tenant for this one
+-- purpose (discovering which tenant an instance belongs to); every OTHER
+-- read of workflow_instances (or its full row) still goes through the
+-- ordinary airuntime_app, RLS-scoped path.
+--
+-- Additive, forward-only: only a GRANT, no DDL on the table itself.
+
+GRANT SELECT ON workflow_instances TO airuntime_relay;

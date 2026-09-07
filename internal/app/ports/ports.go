@@ -193,6 +193,69 @@ type GraphAppender interface {
 	Append(ctx context.Context, ec *execctx.ExecutionContext, n AppendNode) (execution.Node, error)
 }
 
+// WorkflowTask is a request to enqueue one dispatch-ready workflow node
+// ([07 §3.9.1] "node becomes Ready -> outbox relay publishes task",
+// [07 I15] "Node result capture and next-task dispatch MUST commit
+// atomically" — inserting this row in the SAME transaction as the
+// AppendNode that recorded the node's Ready/ConditionMet history event is
+// what makes that invariant hold, mirroring EventSink.Enqueue's own
+// same-transaction-as-the-state-change shape exactly). VisibleAt is when
+// the relay ([internal/runtime/relay], via WorkflowTaskReader) may first
+// dispatch it — the zero value means "now" ([07 §3.4.1] "task enqueued");
+// a `timer` node's resume sets it to the timer's fire instant instead
+// ([07 §3.12]).
+type WorkflowTask struct {
+	InstanceID string
+	NodeID     string
+	Attempt    int
+	VisibleAt  time.Time
+}
+
+// WorkflowTaskWriter enqueues a workflow task within the caller's
+// transaction. A narrow, workflow-specific sibling of GraphAppender/
+// EventSink — not folded into GraphAppender itself because a graph append
+// and a task enqueue are two different tables with two different
+// downstream consumers (replay/audit vs. the task-dispatch relay), the
+// same separation EventSink already draws from GraphAppender for the
+// identical reason ([ADR-0032]).
+type WorkflowTaskWriter interface {
+	EnqueueTask(ctx context.Context, ec *execctx.ExecutionContext, t WorkflowTask) error
+}
+
+// WorkflowWait is the durable detail of what a Waiting node is waiting
+// for ([07 §3.12], migration 0012's own reasoning: history's
+// WorkflowNodePayload only carries NodeID/ToState, not enough for a
+// resumer to know WHICH correlation key or WHICH approval binding governs
+// this node). Exactly one of CorrelationKey (wait_event), FireAt (timer),
+// or Detail (wait_approval's encoded approval.Request) is meaningful,
+// selected by Kind — mirroring Binding's own "exactly one source
+// populated" discipline in internal/domain/workflow.
+type WorkflowWait struct {
+	InstanceID      string
+	NodeID          string
+	Kind            string // "timer" | "wait_event" | "wait_approval"
+	CorrelationKey  string
+	FireAt          time.Time
+	Detail          []byte
+}
+
+// WorkflowWaitWriter registers a node's wait, and resolves it, within the
+// caller's transaction — both committed atomically with the AppendNode
+// that records the corresponding Ready->Waiting or Waiting->{Ready,Failed}
+// transition, the same reasoning WorkflowTaskWriter documents for
+// Ready->Scheduled dispatch ([07 I15]).
+type WorkflowWaitWriter interface {
+	Register(ctx context.Context, ec *execctx.ExecutionContext, w WorkflowWait) error
+	// Resolve marks a still-pending wait resolved, storing the outcome
+	// detail a resumed node's own Scheduled->Running->Completed pass reads
+	// back (WaitReader.Wait) to know what to record. Refuses
+	// (WORKFLOW_WAIT_ALREADY_RESOLVED-class error, adapter-defined code)
+	// if the wait is already resolved — resume is claim-once, so a second
+	// event matching the same correlation key, or a duplicate approval
+	// decision, cannot double-process the same node.
+	Resolve(ctx context.Context, ec *execctx.ExecutionContext, instanceID, nodeID string, detail []byte) error
+}
+
 // AuditWriter appends tenant-bound audit records within the caller's
 // transaction, so the audited state change and its audit record commit
 // atomically ([18 §3.13.2], [23 §3.8]: "audit write fails -> fail the
@@ -227,6 +290,8 @@ type Tx interface {
 	Graph() GraphAppender
 	Events() EventSink
 	Audit() AuditWriter
+	WorkflowTasks() WorkflowTaskWriter
+	WorkflowWaits() WorkflowWaitWriter
 }
 
 // UnitOfWork runs fn inside a single transaction, binding the RLS tenant for

@@ -29,11 +29,13 @@ func (f *fakeUnitOfWork) Do(ctx context.Context, ec *execctx.ExecutionContext, f
 
 type fakeTx struct{ uow *fakeUnitOfWork }
 
-func (t *fakeTx) Conversations() ports.ConversationStore { return nil }
-func (t *fakeTx) Runs() ports.RunStore                   { return nil }
-func (t *fakeTx) Graph() ports.GraphAppender             { return nil }
-func (t *fakeTx) Events() ports.EventSink                { return nil }
-func (t *fakeTx) Audit() ports.AuditWriter               { return fakeAuditWriter{t.uow} }
+func (t *fakeTx) Conversations() ports.ConversationStore  { return nil }
+func (t *fakeTx) Runs() ports.RunStore                    { return nil }
+func (t *fakeTx) Graph() ports.GraphAppender              { return nil }
+func (t *fakeTx) Events() ports.EventSink                 { return nil }
+func (t *fakeTx) Audit() ports.AuditWriter                { return fakeAuditWriter{t.uow} }
+func (t *fakeTx) WorkflowTasks() ports.WorkflowTaskWriter { return nil }
+func (t *fakeTx) WorkflowWaits() ports.WorkflowWaitWriter { return nil }
 
 type fakeAuditWriter struct{ uow *fakeUnitOfWork }
 

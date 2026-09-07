@@ -47,11 +47,13 @@ func (f *fakeUnitOfWork) RunNodes(runID string) []execution.Node {
 
 type fakeTx struct{ uow *fakeUnitOfWork }
 
-func (t *fakeTx) Conversations() ports.ConversationStore { return nil }
-func (t *fakeTx) Runs() ports.RunStore                   { return fakeRunStore{t.uow} }
-func (t *fakeTx) Graph() ports.GraphAppender             { return fakeGraphAppender{t.uow} }
-func (t *fakeTx) Events() ports.EventSink                { return nil }
-func (t *fakeTx) Audit() ports.AuditWriter               { return fakeAuditWriter{t.uow} }
+func (t *fakeTx) Conversations() ports.ConversationStore  { return nil }
+func (t *fakeTx) Runs() ports.RunStore                    { return fakeRunStore{t.uow} }
+func (t *fakeTx) Graph() ports.GraphAppender              { return fakeGraphAppender{t.uow} }
+func (t *fakeTx) Events() ports.EventSink                 { return nil }
+func (t *fakeTx) Audit() ports.AuditWriter                { return fakeAuditWriter{t.uow} }
+func (t *fakeTx) WorkflowTasks() ports.WorkflowTaskWriter { return nil }
+func (t *fakeTx) WorkflowWaits() ports.WorkflowWaitWriter { return nil }
 
 type fakeAuditWriter struct{ uow *fakeUnitOfWork }
 

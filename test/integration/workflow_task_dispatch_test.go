@@ -172,15 +172,13 @@ func TestWorkflowTaskDispatch_ReadyTaskIsPublishedAndMarkedScheduled(t *testing.
 		t.Fatalf("received %d messages on the task stream, want 1", got)
 	}
 
-	// Cleanup.
-	cleanupTx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("cleanup tx begin: %v", err)
-	}
-	if _, err := cleanupTx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant); err != nil {
-		t.Fatalf("cleanup tenant bind: %v", err)
-	}
-	_, _ = cleanupTx.Exec(ctx, `DELETE FROM workflow_tasks WHERE tenant_id = $1`, tenant)
-	_, _ = cleanupTx.Exec(ctx, `DELETE FROM workflow_instances WHERE tenant_id = $1`, tenant)
-	_ = cleanupTx.Commit(ctx)
+	// No cleanup DELETE here: workflow_tasks and workflow_instances grant
+	// neither airuntime_app nor airuntime_relay any DELETE (confirmed via
+	// \dp against the real schema — only airuntime_migrate has it), so a
+	// DELETE attempt would fail with "permission denied," abort the
+	// transaction, and silently no-op every statement after it. Every ID
+	// here is freshly generated (ids.New) per run, so leftover rows
+	// across runs are harmless test residue — the same append-only
+	// acceptance execution_graph_nodes already has, since no test in
+	// this package cleans that up either.
 }

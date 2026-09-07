@@ -16,6 +16,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -299,6 +300,71 @@ func (t *txScope) Append(ctx context.Context, ec *execctx.ExecutionContext, n po
 	}
 	t.appended = append(t.appended, node)
 	return node, nil
+}
+
+// WorkflowTaskWriter.
+func (t *txScope) WorkflowTasks() ports.WorkflowTaskWriter { return t }
+
+// Enqueue inserts a workflow_tasks row in state 'ready' — [07 §3.9.1]'s
+// "node becomes Ready" moment, in the SAME transaction as the AppendNode
+// that recorded it ([07 I15]). A zero VisibleAt means "now" (immediate
+// dispatch candidacy); a `timer` node's resume sets a future instant
+// ([07 §3.12]) that WorkflowTaskReader.Unpublished's own visible_at <=
+// now() filter then honors.
+func (t *txScope) EnqueueTask(ctx context.Context, ec *execctx.ExecutionContext, task ports.WorkflowTask) error {
+	visibleAt := task.VisibleAt
+	if visibleAt.IsZero() {
+		visibleAt = ec.Clock().Now()
+	}
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO workflow_tasks (id, tenant_id, instance_id, node_id, state, attempt, visible_at)
+		VALUES ($1, $2, $3, $4, 'ready', $5, $6)`,
+		ids.New("wt"), ec.Tenant().String(), task.InstanceID, task.NodeID, task.Attempt, visibleAt)
+	if err != nil {
+		return perr.New(perr.Unavailable, "WORKFLOW_TASK_WRITE_FAILED")
+	}
+	return nil
+}
+
+// WorkflowWaitWriter.
+func (t *txScope) WorkflowWaits() ports.WorkflowWaitWriter { return t }
+
+// Register inserts a workflow_waits row (migration 0012) recording what a
+// node just transitioned Ready->Waiting is waiting for, in the SAME
+// transaction as that AppendNode.
+func (t *txScope) Register(ctx context.Context, ec *execctx.ExecutionContext, w ports.WorkflowWait) error {
+	var fireAt *time.Time
+	if !w.FireAt.IsZero() {
+		fireAt = &w.FireAt
+	}
+	_, err := t.tx.Exec(ctx, `
+		INSERT INTO workflow_waits (instance_id, node_id, tenant_id, kind, correlation_key, fire_at, detail)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		w.InstanceID, w.NodeID, ec.Tenant().String(), w.Kind, nullify(w.CorrelationKey), fireAt, w.Detail)
+	if err != nil {
+		return perr.New(perr.Unavailable, "WORKFLOW_WAIT_WRITE_FAILED")
+	}
+	return nil
+}
+
+// Resolve claims a still-pending wait, storing the captured outcome
+// detail — WHERE resolved_at IS NULL makes this claim-once: a second
+// caller (e.g. a duplicate event matching the same correlation key)
+// affects zero rows and gets a real error rather than silently
+// overwriting the first resolution.
+func (t *txScope) Resolve(ctx context.Context, ec *execctx.ExecutionContext, instanceID, nodeID string, detail []byte) error {
+	tag, err := t.tx.Exec(ctx, `
+		UPDATE workflow_waits SET detail = $3, resolved_at = $4
+		WHERE instance_id = $1 AND node_id = $2 AND resolved_at IS NULL`,
+		instanceID, nodeID, detail, ec.Clock().Now())
+	if err != nil {
+		return perr.New(perr.Unavailable, "WORKFLOW_WAIT_RESOLVE_FAILED")
+	}
+	if tag.RowsAffected() == 0 {
+		return perr.New(perr.FailedPrecondition, "WORKFLOW_WAIT_ALREADY_RESOLVED_OR_NOT_FOUND",
+			perr.I("instance_id", instanceID), perr.I("node_id", nodeID))
+	}
+	return nil
 }
 
 // EventSink.

@@ -211,15 +211,21 @@ func main() {
 	// fold to state, verify node still Ready" through "invoke... append
 	// NodeCompleted") gives toolExecSvc a SECOND real caller, alongside the
 	// orchestrator above. Requires the SAME capability registry (hence
-	// gated on hostServer, same reasoning as orchestratorSvc) AND a real
-	// Postgres pool (workflowexec.InstanceReader/DefinitionReader read
-	// workflow_instances/workflow_definitions, absent for the memory
-	// store) AND NATS (its own WorkflowTaskConsumer connection, separate
-	// from every other JetStream client in this file, same "each adapter
-	// dials independently" discipline buildEventConsumerService already
-	// follows) — "absence, not a disabled flag" on all three.
+	// gated on hostServer, same reasoning as orchestratorSvc), a real
+	// Postgres pool (workflowexec.DefinitionReader/WaitReader read
+	// workflow_definitions/workflow_waits, absent for the memory store),
+	// NATS (its own WorkflowTaskConsumer connection, separate from every
+	// other JetStream client in this file, same "each adapter dials
+	// independently" discipline buildEventConsumerService already
+	// follows), AND relayDatabaseURL: workflowexec.InstanceReader
+	// (postgres.InstanceLookup) is a CROSS-TENANT, BYPASSRLS
+	// (airuntime_relay) read by necessity — every executor entry point is
+	// handed only an instance id, before any tenant is known, and RLS
+	// cannot scope a read to a tenant that read's own job is to discover
+	// (migration 0013's own reasoning) — "absence, not a disabled flag"
+	// on all four.
 	stopWorkflowExecutor := func() {}
-	if hostServer != nil && pgPool != nil && cfg.natsURL != "" {
+	if hostServer != nil && pgPool != nil && cfg.natsURL != "" && cfg.relayDatabaseURL != "" {
 		execCtx, stop := context.WithCancel(ctx)
 		stopWorkflowExecutor = stop
 		startWorkflowExecutor(execCtx, cfg, st, capRegistry, toolExecSvc, pgPool, facilities)
@@ -668,15 +674,19 @@ func buildEventConsumerService(cfg deploymentConfig, facilities obs.Facilities) 
 }
 
 // startWorkflowExecutor wires and starts the Workflow Engine's executor
-// ([07 §3.9.1]): a WorkflowReader (over pgPool, the same airuntime_app
-// pool the main store already uses — InstanceReader/DefinitionReader are
-// tenant-scoped reads, not the cross-tenant BYPASSRLS relay pattern) feeds
-// workflowexec.Service, which ExecuteTask dispatches into from a
-// WorkflowTaskConsumer over its OWN JetStream connection (independent
-// lifecycle from every other adapter in this file, matching
-// buildEventConsumerService's own reasoning). Runs Consume in its own
-// goroutine until ctx is cancelled; a per-task error is logged, not fatal
-// — one bad task must not take down the whole executor loop.
+// ([07 §3.9.1]): a WorkflowReader (over pgPool, the airuntime_app pool
+// the main store already uses — DefinitionReader/WaitReader are
+// tenant-scoped reads, called only once the tenant is already known)
+// plus an InstanceLookup (over a SEPARATE relay-role pool, BYPASSRLS —
+// see its own doc comment for why the very first lookup, by instance id
+// alone, cannot be RLS-scoped) feed workflowexec.Service, which
+// ExecuteTask dispatches into from a WorkflowTaskConsumer over its OWN
+// JetStream connection (independent lifecycle from every other adapter
+// in this file, matching buildEventConsumerService's own reasoning). The
+// timer poller ([07 §3.12]) shares the same relay pool. Runs both loops
+// in their own goroutines until ctx is cancelled; a per-task or
+// per-timer error is logged, not fatal — one bad task must not take down
+// the whole executor.
 func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, capRegistry apporchestrator.CapabilityRegistrySource,
 	toolExecSvc *apptoolexec.Service, pgPool *pgxpool.Pool, facilities obs.Facilities) {
 	pub, _, err := jetstream.Connect(ctx, cfg.natsURL)
@@ -687,9 +697,14 @@ func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, 
 	if err != nil {
 		log.Fatalf("workflow executor task stream: %v", err)
 	}
+	relayPool, err := pgxpool.New(ctx, cfg.relayDatabaseURL)
+	if err != nil {
+		log.Fatalf("workflow executor relay pool: %v", err)
+	}
 
 	reader := postgres.NewWorkflowReader(pgPool)
-	svc, err := workflowexec.New(st, reader, reader, st, st, capRegistry, toolExecSvc, facilities)
+	instances := postgres.NewInstanceLookup(relayPool)
+	svc, err := workflowexec.New(st, instances, reader, reader, st, st, capRegistry, toolExecSvc, facilities)
 	if err != nil {
 		log.Fatalf("workflow executor service: %v", err)
 	}
@@ -706,6 +721,41 @@ func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, 
 			log.Printf("workflow executor consume loop exited: %v", err)
 		}
 	}()
+
+	go pollTimers(ctx, postgres.NewFiredTimerReader(relayPool), svc)
+}
+
+// pollTimers finds every tenant's fired-but-unresolved timers on a fixed
+// interval and resumes each — ResumeTimer's own claim-once Resolve makes
+// a duplicate poll (or a timer picked up twice before its resolution
+// commits) safe: the second caller simply gets
+// WORKFLOWEXEC_WAIT_ALREADY_RESOLVED, logged and skipped, not double-
+// processed. One timer's error does not stop the cycle from resuming the
+// rest.
+func pollTimers(ctx context.Context, reader *postgres.FiredTimerReader, svc *workflowexec.Service) {
+	const interval = 5 * time.Second
+	bootstrapEC := execctx.System(execctx.Config{})
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		fired, err := reader.Fired(ctx, 100)
+		if err != nil {
+			log.Printf("timer poll cycle error: %v", err)
+		}
+		for _, ft := range fired {
+			if err := svc.ResumeTimer(ctx, bootstrapEC, ft.InstanceID, ft.NodeID); err != nil {
+				log.Printf("resume timer %s/%s: %v", ft.InstanceID, ft.NodeID, err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+	}
 }
 
 // randomToken mints a binding token's raw bytes — crypto/rand, deliberately
