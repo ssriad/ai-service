@@ -38,6 +38,21 @@ type Message struct {
 	Payload       []byte
 }
 
+// TaskPayload is what rides in a workflow task's Message.Payload
+// ([07 §3.9.1] "outbox relay publishes task") — just enough for a worker
+// to load the right instance's history and act on the right node
+// ("W->>PG: load history, fold to state, verify node still Ready" — the
+// worker re-derives everything else itself; this payload is not a cache
+// of node state). Lives here, not in the postgres Reader that produces it
+// or the jetstream Consumer that decodes it, because both are adapters
+// that must agree on ONE wire shape without importing each other; relay
+// is the neutral package both already depend on.
+type TaskPayload struct {
+	InstanceID string `json:"instance_id"`
+	NodeID     string `json:"node_id"`
+	Attempt    int    `json:"attempt"`
+}
+
 // Reader is the outbox side. Unpublished returns rows in append order (oldest
 // first) so publish order matches production order. MarkPublished is idempotent.
 type Reader interface {

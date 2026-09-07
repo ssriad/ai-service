@@ -13,6 +13,7 @@ import (
 	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/conversation"
 	"github.com/airuntime/platform/internal/domain/execution"
+	"github.com/airuntime/platform/internal/domain/shared"
 	"github.com/airuntime/platform/internal/platform/execctx"
 )
 
@@ -241,6 +242,18 @@ type UnitOfWork interface {
 type GraphReader interface {
 	History(ctx context.Context, ec *execctx.ExecutionContext, instanceID string) ([]execution.Node, error)
 	RunNodes(ctx context.Context, ec *execctx.ExecutionContext, runID string) ([]execution.Node, error)
+}
+
+// RunReader reads a run's own durable metadata outside a write
+// transaction — today, just the principal snapshot a workflow instance's
+// resume path rehydrates ExecutionContext from ([07 §3.9.4], I12; [A5
+// §4.2] "principal — verified claims snapshot [ADR-0013]"). ec scopes the
+// read to its own tenant via RLS exactly like GraphReader — the caller
+// must already know (from workflow_instances.tenant_id) which tenant's
+// run this is, matching how History/RunNodes are looked up by ID within
+// an already-tenant-bound ec, never across tenants.
+type RunReader interface {
+	RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, runID string) (shared.Principal, error)
 }
 
 // GraphCommitObserver is notified, AFTER a unit of work commits, of the graph

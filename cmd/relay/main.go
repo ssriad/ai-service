@@ -1,6 +1,9 @@
 // Command relay runs the Outbox Relay ([ADR-0032]) as a standalone daemon: it
-// drains outbox_events to JetStream at-least-once. Composition root only — it
-// wires the relay-role Postgres reader and the JetStream publisher and loops.
+// drains outbox_events to JetStream at-least-once, AND (same daemon, same
+// role, same mechanism, [07 §3.9.1] "outbox relay publishes task") drains
+// workflow_tasks to the SEPARATE task-dispatch stream. Composition root
+// only — it wires the relay-role Postgres readers and the JetStream
+// publishers and loops both.
 package main
 
 import (
@@ -38,9 +41,19 @@ func main() {
 	}
 	defer closePub()
 
-	r := relay.New(relay.FromOutbox(postgres.NewRelayReader(pool)), pub, stdlog{}, 100)
+	// The workflow-task publisher shares the SAME JetStream connection
+	// (pub.JetStream()) but ensures a SEPARATE stream/subject grammar
+	// ([07 §3.9.1], deliberately distinct from the domain-event bus, [17]).
+	wfPub, err := jetstream.NewWorkflowTaskPublisherWithJetStream(ctx, pub.JetStream())
+	if err != nil {
+		log.Fatalf("workflow task jetstream: %v", err)
+	}
+
+	eventRelay := relay.New(relay.FromOutbox(postgres.NewRelayReader(pool)), pub, stdlog{}, 100)
+	workflowTaskRelay := relay.New(postgres.NewWorkflowTaskReader(pool), wfPub, stdlog{}, 100)
+
 	interval := 500 * time.Millisecond
-	log.Printf("relay draining outbox every %s", interval)
+	log.Printf("relay draining outbox + workflow tasks every %s", interval)
 	for {
 		select {
 		case <-ctx.Done():
@@ -48,8 +61,11 @@ func main() {
 			return
 		default:
 		}
-		if _, err := r.RunOnce(ctx); err != nil {
-			log.Printf("relay cycle error: %v", err)
+		if _, err := eventRelay.RunOnce(ctx); err != nil {
+			log.Printf("event relay cycle error: %v", err)
+		}
+		if _, err := workflowTaskRelay.RunOnce(ctx); err != nil {
+			log.Printf("workflow task relay cycle error: %v", err)
 		}
 		select {
 		case <-ctx.Done():

@@ -99,6 +99,41 @@ func (s *Store) RunNodes(ctx context.Context, ec *execctx.ExecutionContext, runI
 		ORDER BY graph_seq ASC`, runID)
 }
 
+// RunPrincipal reads back the principal snapshot OpenRun persisted at open
+// ([07 §3.9.4] ExecutionContext rehydration, I12). A NULL column (a run
+// opened before migration 0010, or whose caller has not been updated to
+// populate it) is NOT-FOUND, not a zero-value principal silently accepted
+// — rehydrating an empty principal would grant an instance no scopes at
+// all rather than honestly failing, and [ADR-0000 P8] fail-closed means
+// the caller must see that distinction.
+func (s *Store) RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, runID string) (shared.Principal, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return shared.Principal{}, perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := bindTenant(ctx, tx, ec); err != nil {
+		return shared.Principal{}, err
+	}
+
+	var raw []byte
+	err = tx.QueryRow(ctx, `SELECT principal FROM runs WHERE id = $1`, runID).Scan(&raw)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return shared.Principal{}, perr.New(perr.NotFound, "RUN_NOT_FOUND")
+		}
+		return shared.Principal{}, perr.New(perr.Unavailable, "RUN_PRINCIPAL_READ_FAILED")
+	}
+	if raw == nil {
+		return shared.Principal{}, perr.New(perr.NotFound, "RUN_PRINCIPAL_NOT_RECORDED")
+	}
+	var p shared.Principal
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return shared.Principal{}, perr.New(perr.DataLoss, "RUN_PRINCIPAL_CORRUPT")
+	}
+	return p, nil
+}
+
 func (s *Store) readNodes(ctx context.Context, ec *execctx.ExecutionContext, sql string, key string) ([]execdom.Node, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -199,10 +234,18 @@ func (t *txScope) OpenInstance(ctx context.Context, ec *execctx.ExecutionContext
 }
 
 func (t *txScope) OpenRun(ctx context.Context, ec *execctx.ExecutionContext, run ports.RunRecord) error {
-	_, err := t.tx.Exec(ctx, `
-		INSERT INTO runs (id, tenant_id, correlation_id, mode, state, workflow_instance_id, last_graph_seq)
-		VALUES ($1, $2, $3, $4, 'running', $5, 0)`,
-		run.ID, ec.Tenant().String(), run.CorrelationID, run.Mode, nullify(run.WorkflowInstanceID))
+	// principal is persisted as the "verified claims snapshot" [A5 §4.2,
+	// ADR-0013] a workflow instance's resume path later rehydrates
+	// ([07 §3.9.4], I12) — captured once, at open, never updated: a run's
+	// principal is what it was asserted with, not a live value.
+	principalJSON, err := json.Marshal(ec.Principal())
+	if err != nil {
+		return perr.New(perr.Internal, "RUN_PRINCIPAL_ENCODE_FAILED")
+	}
+	_, err = t.tx.Exec(ctx, `
+		INSERT INTO runs (id, tenant_id, correlation_id, mode, state, workflow_instance_id, last_graph_seq, principal)
+		VALUES ($1, $2, $3, $4, 'running', $5, 0, $6)`,
+		run.ID, ec.Tenant().String(), run.CorrelationID, run.Mode, nullify(run.WorkflowInstanceID), principalJSON)
 	if err != nil {
 		return perr.New(perr.Unavailable, "RUN_OPEN_FAILED")
 	}

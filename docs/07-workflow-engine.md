@@ -554,9 +554,11 @@ The engine is a **general durable execution service**, not an AI component. Its 
 | I13 | Correlation keys **MUST** be tenant-scoped | Key composition includes tenant | Cross-tenant signal test |
 | I14 | Workflow history **MUST** be part of the Execution Graph, not a parallel record | One store; `replay_relevant` flag | Schema review; single-query audit test |
 | I15 | Node result capture and next-task dispatch **MUST** commit atomically | Transactional outbox ([17 §6]) | Crash-injection test between commit and publish |
-| I16 | The engine **MUST NOT** import the planner, and **MUST NOT** invoke a model except as a capability node | Import lint | CI, blocking |
+| I16 | The engine **MUST NOT** import the planner's decomposition/strategy logic, and **MUST NOT** invoke a model except as a capability node | Import lint (scoped; see note) | CI, blocking |
 | I17 | A definition **MUST** pass validation regardless of source — authored or generated | One validation gate | Test with a malformed generated definition |
 | I18 | Every bound in §3.18 **MUST** be enforced | Admission and validation checks | Load test per dimension |
+
+**I16 clarification (added during Increment 8 implementation):** `capreg.Registry.Resolve` — the ONLY capability-resolution entry point ([05 §3.3.2], used identically by the orchestrator, [08]/[09]) — is typed to accept `plan.Requirement` as its resolution key. `plan.Requirement` here is an opaque matching key (capability kind, tags, required side effect, required scopes); it carries no decomposition, strategy, or multi-step planning logic. The engine's executor MAY import `internal/domain/plan` for the sole purpose of constructing a `plan.Requirement` to pass to `capreg.Registry.Resolve`/`capreg.Pin` when dispatching a `capability` node. It MUST NOT call any other `plan` package function, and MUST NOT perform requirement decomposition — that remains exclusively the orchestrator's (doc 08's) responsibility. The prohibition this invariant protects is the engine acquiring planning behavior, not the engine touching the `plan` package's data type.
 
 ---
 

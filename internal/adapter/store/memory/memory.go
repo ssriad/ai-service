@@ -17,12 +17,18 @@ import (
 	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/conversation"
 	"github.com/airuntime/platform/internal/domain/execution"
+	"github.com/airuntime/platform/internal/domain/shared"
 	perr "github.com/airuntime/platform/internal/platform/errors"
 	"github.com/airuntime/platform/internal/platform/execctx"
 	"github.com/airuntime/platform/internal/platform/ids"
 )
 
 type convKey struct{ tenant, id string }
+
+// runKey scopes a run row by tenant, matching convKey's own pattern —
+// mirrors RLS's tenant_id predicate structurally, so a cross-tenant
+// RunPrincipal read misses exactly like it would against Postgres.
+type runKey struct{ tenant, id string }
 
 type outboxRow struct {
 	rec       ports.Event
@@ -37,6 +43,7 @@ type Store struct {
 	nodes         []execution.Node
 	runGraphSeq   map[string]int64 // run_id -> last graph_seq
 	instHistSeq   map[string]int64 // instance_id -> last history_seq
+	runPrincipals map[runKey]shared.Principal
 	outbox        []*outboxRow
 	outboxSeq     int64
 	auditRecords  []audit.Record
@@ -51,6 +58,7 @@ func New(observers ...ports.GraphCommitObserver) *Store {
 		conversations: make(map[convKey]conversation.Conversation),
 		runGraphSeq:   make(map[string]int64),
 		instHistSeq:   make(map[string]int64),
+		runPrincipals: make(map[runKey]shared.Principal),
 		observers:     observers,
 	}
 }
@@ -173,10 +181,11 @@ type txn struct {
 	parent *Store
 	tenant string
 
-	stagedConvs  map[convKey]conversation.Conversation
-	stagedNodes  []execution.Node
-	stagedEvents []ports.Event
-	stagedAudit  []audit.Record
+	stagedConvs      map[convKey]conversation.Conversation
+	stagedNodes      []execution.Node
+	stagedEvents     []ports.Event
+	stagedAudit      []audit.Record
+	stagedPrincipals map[runKey]shared.Principal
 	// local sequence allocation, seeded from committed state at first use.
 	graphSeq map[string]int64
 	histSeq  map[string]int64
@@ -199,6 +208,9 @@ func (t *txn) commit() {
 		s.outbox = append(s.outbox, &outboxRow{rec: ev, seq: s.outboxSeq})
 	}
 	s.auditRecords = append(s.auditRecords, t.stagedAudit...)
+	for k, v := range t.stagedPrincipals {
+		s.runPrincipals[k] = v
+	}
 }
 
 // Tx accessors.
@@ -242,7 +254,26 @@ func (t *txn) OpenInstance(ctx context.Context, ec *execctx.ExecutionContext, in
 }
 
 func (t *txn) OpenRun(ctx context.Context, ec *execctx.ExecutionContext, run ports.RunRecord) error {
+	if t.stagedPrincipals == nil {
+		t.stagedPrincipals = make(map[runKey]shared.Principal)
+	}
+	t.stagedPrincipals[runKey{tenant: t.tenant, id: run.ID}] = ec.Principal()
 	return nil
+}
+
+// RunPrincipal reads back the principal OpenRun staged — mirrors the
+// Postgres adapter's RUN_NOT_FOUND / RUN_PRINCIPAL_NOT_RECORDED
+// distinction is unnecessary here (this store never has a run row with no
+// principal at all, unlike a pre-migration-0010 Postgres row), so a
+// missing entry is simply RUN_NOT_FOUND.
+func (s *Store) RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, runID string) (shared.Principal, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.runPrincipals[runKey{tenant: ec.Tenant().String(), id: runID}]
+	if !ok {
+		return shared.Principal{}, perr.New(perr.NotFound, "RUN_NOT_FOUND")
+	}
+	return p, nil
 }
 
 // GraphAppender: allocate sequences from the (staged-over-committed) counters.

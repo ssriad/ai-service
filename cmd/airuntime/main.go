@@ -50,6 +50,7 @@ import (
 	apprun "github.com/airuntime/platform/internal/app/run"
 	appstream "github.com/airuntime/platform/internal/app/stream"
 	apptoolexec "github.com/airuntime/platform/internal/app/toolexec"
+	"github.com/airuntime/platform/internal/app/workflowexec"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/model"
 	"github.com/airuntime/platform/internal/domain/toolreg"
@@ -57,6 +58,7 @@ import (
 	"github.com/airuntime/platform/internal/platform/execctx"
 	"github.com/airuntime/platform/internal/platform/ids"
 	"github.com/airuntime/platform/internal/platform/obs"
+	"github.com/airuntime/platform/internal/runtime/relay"
 )
 
 // store is the concrete backing: a UnitOfWork, a GraphReader, and an
@@ -65,6 +67,7 @@ type store interface {
 	ports.UnitOfWork
 	ports.GraphReader
 	ports.AuditReader
+	ports.RunReader
 }
 
 func main() {
@@ -203,6 +206,26 @@ func main() {
 			log.Fatalf("orchestrator: %v", err)
 		}
 	}
+
+	// The Workflow Engine's executor ([07 §3.9.1] "W->>PG: load history,
+	// fold to state, verify node still Ready" through "invoke... append
+	// NodeCompleted") gives toolExecSvc a SECOND real caller, alongside the
+	// orchestrator above. Requires the SAME capability registry (hence
+	// gated on hostServer, same reasoning as orchestratorSvc) AND a real
+	// Postgres pool (workflowexec.InstanceReader/DefinitionReader read
+	// workflow_instances/workflow_definitions, absent for the memory
+	// store) AND NATS (its own WorkflowTaskConsumer connection, separate
+	// from every other JetStream client in this file, same "each adapter
+	// dials independently" discipline buildEventConsumerService already
+	// follows) — "absence, not a disabled flag" on all three.
+	stopWorkflowExecutor := func() {}
+	if hostServer != nil && pgPool != nil && cfg.natsURL != "" {
+		execCtx, stop := context.WithCancel(ctx)
+		stopWorkflowExecutor = stop
+		startWorkflowExecutor(execCtx, cfg, st, capRegistry, toolExecSvc, pgPool, facilities)
+		log.Printf("workflow executor configured")
+	}
+	defer stopWorkflowExecutor()
 
 	// The interceptor stack ([20 §10]) is assembled here, outermost-first, and
 	// nowhere else — its order is load-bearing and asserted by a test ([20 I8]).
@@ -642,6 +665,47 @@ func buildEventConsumerService(cfg deploymentConfig, facilities obs.Facilities) 
 		log.Fatalf("event consumer service: %v", err)
 	}
 	return svc
+}
+
+// startWorkflowExecutor wires and starts the Workflow Engine's executor
+// ([07 §3.9.1]): a WorkflowReader (over pgPool, the same airuntime_app
+// pool the main store already uses — InstanceReader/DefinitionReader are
+// tenant-scoped reads, not the cross-tenant BYPASSRLS relay pattern) feeds
+// workflowexec.Service, which ExecuteTask dispatches into from a
+// WorkflowTaskConsumer over its OWN JetStream connection (independent
+// lifecycle from every other adapter in this file, matching
+// buildEventConsumerService's own reasoning). Runs Consume in its own
+// goroutine until ctx is cancelled; a per-task error is logged, not fatal
+// — one bad task must not take down the whole executor loop.
+func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, capRegistry apporchestrator.CapabilityRegistrySource,
+	toolExecSvc *apptoolexec.Service, pgPool *pgxpool.Pool, facilities obs.Facilities) {
+	pub, _, err := jetstream.Connect(ctx, cfg.natsURL)
+	if err != nil {
+		log.Fatalf("workflow executor jetstream: %v", err)
+	}
+	wfPub, err := jetstream.NewWorkflowTaskPublisherWithJetStream(ctx, pub.JetStream())
+	if err != nil {
+		log.Fatalf("workflow executor task stream: %v", err)
+	}
+
+	reader := postgres.NewWorkflowReader(pgPool)
+	svc, err := workflowexec.New(st, reader, reader, st, st, capRegistry, toolExecSvc, facilities)
+	if err != nil {
+		log.Fatalf("workflow executor service: %v", err)
+	}
+
+	consumer := jetstream.NewWorkflowTaskConsumer(wfPub.JetStream())
+	go func() {
+		bootstrapEC := execctx.System(execctx.Config{})
+		err := consumer.Consume(ctx, func(taskCtx context.Context, task relay.TaskPayload, deliveryCount int) error {
+			return svc.ExecuteTask(taskCtx, bootstrapEC, workflowexec.InstanceTask{
+				InstanceID: task.InstanceID, NodeID: task.NodeID, Attempt: task.Attempt,
+			})
+		})
+		if err != nil && ctx.Err() == nil {
+			log.Printf("workflow executor consume loop exited: %v", err)
+		}
+	}()
 }
 
 // randomToken mints a binding token's raw bytes — crypto/rand, deliberately
