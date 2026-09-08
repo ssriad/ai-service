@@ -61,7 +61,7 @@ func legalNodeTransitions() []nodeTransitionRow {
 			NodeStateTimedOut, NodeStateCancelled,
 		}},
 		{NodeStateTimedOut, []NodeState{NodeStateScheduled, NodeStateFailed}},
-		{NodeStateWaiting, []NodeState{NodeStateReady, NodeStateFailed}},
+		{NodeStateWaiting, []NodeState{NodeStateReady, NodeStateFailed, NodeStateCancelled}},
 		{NodeStateCompleted, []NodeState{NodeStateCompensating}},
 		{NodeStateCompensating, []NodeState{NodeStateCompensated, NodeStateCompensationFailed}},
 		{NodeStateFailed, nil},
@@ -228,7 +228,11 @@ func (e NodeExecution) TimeOut() (NodeExecution, error) {
 	return e, nil
 }
 
-// Cancel: Running -> Cancelled ("instance cancelled").
+// Cancel: Running -> Cancelled ("instance cancelled"), or Waiting ->
+// Cancelled ([07 §3.14] "Waiting nodes resolve immediately" — a
+// suspended node has no in-flight work to signal or grace-period, so
+// cancelling it is immediate, unlike a Running node's own cooperative
+// cancellation).
 func (e NodeExecution) Cancel() (NodeExecution, error) {
 	if err := transitionNode(e.state, NodeStateCancelled); err != nil {
 		return e, err

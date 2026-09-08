@@ -1,7 +1,7 @@
 // RunService is the primary execution surface ([20 §3]), a PUBLIC T1 service.
-// This increment defines StartRun, StreamRun, and GetRun; CancelRun and
-// ResolveApproval are specified in the catalogue and added additively in their
-// own increments.
+// StartRun, StreamRun, and GetRun were the initial increment; CancelRun and
+// ResolveApproval are this increment's own additive completion of the
+// catalogue.
 //
 // StreamRun is server-streaming ([20 §5]). The stream is a PROJECTION of the
 // authoritative Execution Graph ([16 §3.1.2], [ADR-0021]): every event derives
@@ -44,6 +44,31 @@ service RunService {
   // retained window ([16 §3.11], [20 §15]): the progressive view is gone but
   // the outcome and detail are not. A read: no idempotency key ([20 §4.1]).
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
+
+  // CancelRun cancels a run's durable workflow instance ([07 §3.14] Cancel
+  // mode — cooperative, distinct from the operator-only Terminate mode
+  // this RPC does not expose). This increment implements ONLY the case
+  // [07 §3.14] itself calls immediate: a currently-Waiting node (nothing
+  // in-flight to signal or grace-period). A run whose instance has a
+  // Scheduled/Running node returns Unimplemented
+  // (WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED) — cooperative
+  // signal-and-grace-period cancellation of running work, and
+  // compensation, are real, separate mechanisms not yet built ([07 §3.11]
+  // compensation is named later-phase). idempotency_key is optional
+  // ([20 §4.1] "Cancel*: Optional — naturally idempotent by target
+  // state").
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+
+  // ResolveApproval delivers a human decision on a wait_approval node
+  // ([09 §3.9.1]) — the unary RPC mid-stream client input is served
+  // through, rather than bidirectional streaming ([20 §5] "the only use
+  // case has a simpler shape"). idempotency_key is REQUIRED ([20 §4.1]
+  // "Also bound to the argument digest") — the digest itself is not a
+  // request field: it was already bound at request time ([09 §3.9.1]
+  // Binding), and this RPC does not let the caller submit a different
+  // one — approving means approving exactly what was recorded, nothing
+  // this RPC re-negotiates.
+  rpc ResolveApproval(ResolveApprovalRequest) returns (ResolveApprovalResponse);
 }
 
 // CapabilityKind mirrors internal/domain/capability.Kind's closed set on the
@@ -244,4 +269,51 @@ message Run {
   string outcome_reason = 5;
   // occurred_at is when the most recent folded node was recorded.
   google.protobuf.Timestamp occurred_at = 6;
+}
+
+message CancelRunRequest {
+  // run_id identifies the run to cancel.
+  string run_id = 1;
+  // reason is a short, operator/caller-supplied explanation, recorded on
+  // the cancellation history event ([07 §3.14] "Cancellation is itself a
+  // history event, so a cancelled instance's record explains who
+  // cancelled it").
+  string reason = 2;
+  // idempotency_key is OPTIONAL ([20 §4.1] "Cancel*: naturally idempotent
+  // by target state") — a repeated call against an already-cancelled
+  // instance is a no-op-shaped success, not required to be deduplicated
+  // by key.
+  string idempotency_key = 3;
+}
+
+message CancelRunResponse {
+  // cancelled is true when this call performed the cancellation (or found
+  // the target already cancelled — idempotent by target state, [20 §4.1]).
+  bool cancelled = 1;
+}
+
+message ResolveApprovalRequest {
+  // run_id identifies the run whose workflow instance owns the pending
+  // approval.
+  string run_id = 1;
+  // step_id identifies the wait_approval node within that instance
+  // ([20 §5] "correlated by run and step").
+  string step_id = 2;
+  // approved is the human decision: true approves, false rejects.
+  bool approved = 3;
+  // approver is the identity the CONSUMING APPLICATION asserts back
+  // ([09 §3.9.1] "Who approves: the consuming application decides...
+  // asserts the approver's identity back," [ADR-0013]) — the runtime
+  // never resolves or validates it itself ([09 §3.9.2] "no user model").
+  string approver = 4;
+  // idempotency_key is REQUIRED ([20 §4.1]) — a repeated call within the
+  // window returns the original result rather than attempting a second
+  // decision on an already-resolved approval.
+  string idempotency_key = 5;
+}
+
+message ResolveApprovalResponse {
+  // resumed is true when the approval was accepted and the instance
+  // resumed; false when rejected (terminal for that step, [09 §3.9.1]).
+  bool resumed = 1;
 }

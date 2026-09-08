@@ -38,7 +38,7 @@ func newRunHarness(t *testing.T) *runHarness {
 	runSvc := apprun.New(store, obs.NewNoop())
 
 	g := grpc.NewServer(testInterceptors().ServerOptions()...)
-	grpcapi.NewRunServer(nil, svc, runSvc, memory.NewPlatformAudit(), obs.NewNoop()).Register(g)
+	grpcapi.NewRunServer(nil, svc, runSvc, nil, memory.NewPlatformAudit(), obs.NewNoop()).Register(g)
 
 	lis := bufconn.Listen(1 << 20)
 	go func() { _ = g.Serve(lis) }()

@@ -1,7 +1,7 @@
 // RunService is the primary execution surface ([20 §3]), a PUBLIC T1 service.
-// This increment defines StartRun, StreamRun, and GetRun; CancelRun and
-// ResolveApproval are specified in the catalogue and added additively in their
-// own increments.
+// StartRun, StreamRun, and GetRun were the initial increment; CancelRun and
+// ResolveApproval are this increment's own additive completion of the
+// catalogue.
 //
 // StreamRun is server-streaming ([20 §5]). The stream is a PROJECTION of the
 // authoritative Execution Graph ([16 §3.1.2], [ADR-0021]): every event derives
@@ -963,6 +963,255 @@ func (x *Run) GetOccurredAt() *timestamppb.Timestamp {
 	return nil
 }
 
+type CancelRunRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// run_id identifies the run to cancel.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// reason is a short, operator/caller-supplied explanation, recorded on
+	// the cancellation history event ([07 §3.14] "Cancellation is itself a
+	// history event, so a cancelled instance's record explains who
+	// cancelled it").
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// idempotency_key is OPTIONAL ([20 §4.1] "Cancel*: naturally idempotent
+	// by target state") — a repeated call against an already-cancelled
+	// instance is a no-op-shaped success, not required to be deduplicated
+	// by key.
+	IdempotencyKey string `protobuf:"bytes,3,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *CancelRunRequest) Reset() {
+	*x = CancelRunRequest{}
+	mi := &file_airuntime_v1_run_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelRunRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelRunRequest) ProtoMessage() {}
+
+func (x *CancelRunRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_airuntime_v1_run_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelRunRequest.ProtoReflect.Descriptor instead.
+func (*CancelRunRequest) Descriptor() ([]byte, []int) {
+	return file_airuntime_v1_run_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *CancelRunRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *CancelRunRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *CancelRunRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+type CancelRunResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// cancelled is true when this call performed the cancellation (or found
+	// the target already cancelled — idempotent by target state, [20 §4.1]).
+	Cancelled     bool `protobuf:"varint,1,opt,name=cancelled,proto3" json:"cancelled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelRunResponse) Reset() {
+	*x = CancelRunResponse{}
+	mi := &file_airuntime_v1_run_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelRunResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelRunResponse) ProtoMessage() {}
+
+func (x *CancelRunResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_airuntime_v1_run_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelRunResponse.ProtoReflect.Descriptor instead.
+func (*CancelRunResponse) Descriptor() ([]byte, []int) {
+	return file_airuntime_v1_run_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *CancelRunResponse) GetCancelled() bool {
+	if x != nil {
+		return x.Cancelled
+	}
+	return false
+}
+
+type ResolveApprovalRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// run_id identifies the run whose workflow instance owns the pending
+	// approval.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// step_id identifies the wait_approval node within that instance
+	// ([20 §5] "correlated by run and step").
+	StepId string `protobuf:"bytes,2,opt,name=step_id,json=stepId,proto3" json:"step_id,omitempty"`
+	// approved is the human decision: true approves, false rejects.
+	Approved bool `protobuf:"varint,3,opt,name=approved,proto3" json:"approved,omitempty"`
+	// approver is the identity the CONSUMING APPLICATION asserts back
+	// ([09 §3.9.1] "Who approves: the consuming application decides...
+	// asserts the approver's identity back," [ADR-0013]) — the runtime
+	// never resolves or validates it itself ([09 §3.9.2] "no user model").
+	Approver string `protobuf:"bytes,4,opt,name=approver,proto3" json:"approver,omitempty"`
+	// idempotency_key is REQUIRED ([20 §4.1]) — a repeated call within the
+	// window returns the original result rather than attempting a second
+	// decision on an already-resolved approval.
+	IdempotencyKey string `protobuf:"bytes,5,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ResolveApprovalRequest) Reset() {
+	*x = ResolveApprovalRequest{}
+	mi := &file_airuntime_v1_run_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveApprovalRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveApprovalRequest) ProtoMessage() {}
+
+func (x *ResolveApprovalRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_airuntime_v1_run_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveApprovalRequest.ProtoReflect.Descriptor instead.
+func (*ResolveApprovalRequest) Descriptor() ([]byte, []int) {
+	return file_airuntime_v1_run_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ResolveApprovalRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *ResolveApprovalRequest) GetStepId() string {
+	if x != nil {
+		return x.StepId
+	}
+	return ""
+}
+
+func (x *ResolveApprovalRequest) GetApproved() bool {
+	if x != nil {
+		return x.Approved
+	}
+	return false
+}
+
+func (x *ResolveApprovalRequest) GetApprover() string {
+	if x != nil {
+		return x.Approver
+	}
+	return ""
+}
+
+func (x *ResolveApprovalRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
+type ResolveApprovalResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// resumed is true when the approval was accepted and the instance
+	// resumed; false when rejected (terminal for that step, [09 §3.9.1]).
+	Resumed       bool `protobuf:"varint,1,opt,name=resumed,proto3" json:"resumed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveApprovalResponse) Reset() {
+	*x = ResolveApprovalResponse{}
+	mi := &file_airuntime_v1_run_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveApprovalResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveApprovalResponse) ProtoMessage() {}
+
+func (x *ResolveApprovalResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_airuntime_v1_run_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveApprovalResponse.ProtoReflect.Descriptor instead.
+func (*ResolveApprovalResponse) Descriptor() ([]byte, []int) {
+	return file_airuntime_v1_run_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ResolveApprovalResponse) GetResumed() bool {
+	if x != nil {
+		return x.Resumed
+	}
+	return false
+}
+
 var File_airuntime_v1_run_proto protoreflect.FileDescriptor
 
 var file_airuntime_v1_run_proto_rawDesc = []byte{
@@ -1073,7 +1322,31 @@ var file_airuntime_v1_run_proto_rawDesc = []byte{
 	0x3b, 0x0a, 0x0b, 0x6f, 0x63, 0x63, 0x75, 0x72, 0x72, 0x65, 0x64, 0x5f, 0x61, 0x74, 0x18, 0x06,
 	0x20, 0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x2e, 0x70, 0x72,
 	0x6f, 0x74, 0x6f, 0x62, 0x75, 0x66, 0x2e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70,
-	0x52, 0x0a, 0x6f, 0x63, 0x63, 0x75, 0x72, 0x72, 0x65, 0x64, 0x41, 0x74, 0x2a, 0xce, 0x02, 0x0a,
+	0x52, 0x0a, 0x6f, 0x63, 0x63, 0x75, 0x72, 0x72, 0x65, 0x64, 0x41, 0x74, 0x22, 0x6a, 0x0a, 0x10,
+	0x43, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x52, 0x75, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74,
+	0x12, 0x15, 0x0a, 0x06, 0x72, 0x75, 0x6e, 0x5f, 0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09,
+	0x52, 0x05, 0x72, 0x75, 0x6e, 0x49, 0x64, 0x12, 0x16, 0x0a, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f,
+	0x6e, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x65, 0x61, 0x73, 0x6f, 0x6e, 0x12,
+	0x27, 0x0a, 0x0f, 0x69, 0x64, 0x65, 0x6d, 0x70, 0x6f, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x5f, 0x6b,
+	0x65, 0x79, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0e, 0x69, 0x64, 0x65, 0x6d, 0x70, 0x6f,
+	0x74, 0x65, 0x6e, 0x63, 0x79, 0x4b, 0x65, 0x79, 0x22, 0x31, 0x0a, 0x11, 0x43, 0x61, 0x6e, 0x63,
+	0x65, 0x6c, 0x52, 0x75, 0x6e, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x1c, 0x0a,
+	0x09, 0x63, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x6c, 0x65, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x08,
+	0x52, 0x09, 0x63, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x6c, 0x65, 0x64, 0x22, 0xa9, 0x01, 0x0a, 0x16,
+	0x52, 0x65, 0x73, 0x6f, 0x6c, 0x76, 0x65, 0x41, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x61, 0x6c, 0x52,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x15, 0x0a, 0x06, 0x72, 0x75, 0x6e, 0x5f, 0x69, 0x64,
+	0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x05, 0x72, 0x75, 0x6e, 0x49, 0x64, 0x12, 0x17, 0x0a,
+	0x07, 0x73, 0x74, 0x65, 0x70, 0x5f, 0x69, 0x64, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06,
+	0x73, 0x74, 0x65, 0x70, 0x49, 0x64, 0x12, 0x1a, 0x0a, 0x08, 0x61, 0x70, 0x70, 0x72, 0x6f, 0x76,
+	0x65, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28, 0x08, 0x52, 0x08, 0x61, 0x70, 0x70, 0x72, 0x6f, 0x76,
+	0x65, 0x64, 0x12, 0x1a, 0x0a, 0x08, 0x61, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x65, 0x72, 0x18, 0x04,
+	0x20, 0x01, 0x28, 0x09, 0x52, 0x08, 0x61, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x65, 0x72, 0x12, 0x27,
+	0x0a, 0x0f, 0x69, 0x64, 0x65, 0x6d, 0x70, 0x6f, 0x74, 0x65, 0x6e, 0x63, 0x79, 0x5f, 0x6b, 0x65,
+	0x79, 0x18, 0x05, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0e, 0x69, 0x64, 0x65, 0x6d, 0x70, 0x6f, 0x74,
+	0x65, 0x6e, 0x63, 0x79, 0x4b, 0x65, 0x79, 0x22, 0x33, 0x0a, 0x17, 0x52, 0x65, 0x73, 0x6f, 0x6c,
+	0x76, 0x65, 0x41, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e,
+	0x73, 0x65, 0x12, 0x18, 0x0a, 0x07, 0x72, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x64, 0x18, 0x01, 0x20,
+	0x01, 0x28, 0x08, 0x52, 0x07, 0x72, 0x65, 0x73, 0x75, 0x6d, 0x65, 0x64, 0x2a, 0xce, 0x02, 0x0a,
 	0x0e, 0x43, 0x61, 0x70, 0x61, 0x62, 0x69, 0x6c, 0x69, 0x74, 0x79, 0x4b, 0x69, 0x6e, 0x64, 0x12,
 	0x1f, 0x0a, 0x1b, 0x43, 0x41, 0x50, 0x41, 0x42, 0x49, 0x4c, 0x49, 0x54, 0x59, 0x5f, 0x4b, 0x49,
 	0x4e, 0x44, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00,
@@ -1143,7 +1416,7 @@ var file_airuntime_v1_run_proto_rawDesc = []byte{
 	0x45, 0x44, 0x10, 0x06, 0x12, 0x17, 0x0a, 0x13, 0x52, 0x55, 0x4e, 0x5f, 0x53, 0x54, 0x41, 0x54,
 	0x45, 0x5f, 0x43, 0x41, 0x4e, 0x43, 0x45, 0x4c, 0x4c, 0x45, 0x44, 0x10, 0x07, 0x12, 0x1e, 0x0a,
 	0x1a, 0x52, 0x55, 0x4e, 0x5f, 0x53, 0x54, 0x41, 0x54, 0x45, 0x5f, 0x42, 0x55, 0x44, 0x47, 0x45,
-	0x54, 0x5f, 0x45, 0x58, 0x48, 0x41, 0x55, 0x53, 0x54, 0x45, 0x44, 0x10, 0x08, 0x32, 0xec, 0x01,
+	0x54, 0x5f, 0x45, 0x58, 0x48, 0x41, 0x55, 0x53, 0x54, 0x45, 0x44, 0x10, 0x08, 0x32, 0x9a, 0x03,
 	0x0a, 0x0a, 0x52, 0x75, 0x6e, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x49, 0x0a, 0x08,
 	0x53, 0x74, 0x61, 0x72, 0x74, 0x52, 0x75, 0x6e, 0x12, 0x1d, 0x2e, 0x61, 0x69, 0x72, 0x75, 0x6e,
 	0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x53, 0x74, 0x61, 0x72, 0x74, 0x52, 0x75, 0x6e,
@@ -1158,12 +1431,23 @@ var file_airuntime_v1_run_proto_rawDesc = []byte{
 	0x6e, 0x12, 0x1b, 0x2e, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31,
 	0x2e, 0x47, 0x65, 0x74, 0x52, 0x75, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1c,
 	0x2e, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x65,
-	0x74, 0x52, 0x75, 0x6e, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x3f, 0x5a, 0x3d,
-	0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x69, 0x72, 0x75, 0x6e,
-	0x74, 0x69, 0x6d, 0x65, 0x2f, 0x70, 0x6c, 0x61, 0x74, 0x66, 0x6f, 0x72, 0x6d, 0x2f, 0x67, 0x65,
-	0x6e, 0x2f, 0x67, 0x6f, 0x2f, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f, 0x76,
-	0x31, 0x3b, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x76, 0x31, 0x62, 0x06, 0x70,
-	0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x74, 0x52, 0x75, 0x6e, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x4c, 0x0a, 0x09,
+	0x43, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x52, 0x75, 0x6e, 0x12, 0x1e, 0x2e, 0x61, 0x69, 0x72, 0x75,
+	0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x43, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x52,
+	0x75, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1f, 0x2e, 0x61, 0x69, 0x72, 0x75,
+	0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x43, 0x61, 0x6e, 0x63, 0x65, 0x6c, 0x52,
+	0x75, 0x6e, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x5e, 0x0a, 0x0f, 0x52, 0x65,
+	0x73, 0x6f, 0x6c, 0x76, 0x65, 0x41, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x61, 0x6c, 0x12, 0x24, 0x2e,
+	0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x73,
+	0x6f, 0x6c, 0x76, 0x65, 0x41, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x61, 0x6c, 0x52, 0x65, 0x71, 0x75,
+	0x65, 0x73, 0x74, 0x1a, 0x25, 0x2e, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2e,
+	0x76, 0x31, 0x2e, 0x52, 0x65, 0x73, 0x6f, 0x6c, 0x76, 0x65, 0x41, 0x70, 0x70, 0x72, 0x6f, 0x76,
+	0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x3f, 0x5a, 0x3d, 0x67, 0x69,
+	0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69,
+	0x6d, 0x65, 0x2f, 0x70, 0x6c, 0x61, 0x74, 0x66, 0x6f, 0x72, 0x6d, 0x2f, 0x67, 0x65, 0x6e, 0x2f,
+	0x67, 0x6f, 0x2f, 0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x2f, 0x76, 0x31, 0x3b,
+	0x61, 0x69, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x76, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f,
+	0x74, 0x6f, 0x33,
 }
 
 var (
@@ -1179,22 +1463,26 @@ func file_airuntime_v1_run_proto_rawDescGZIP() []byte {
 }
 
 var file_airuntime_v1_run_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_airuntime_v1_run_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_airuntime_v1_run_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_airuntime_v1_run_proto_goTypes = []any{
-	(CapabilityKind)(0),           // 0: airuntime.v1.CapabilityKind
-	(SideEffectClass)(0),          // 1: airuntime.v1.SideEffectClass
-	(RunEventType)(0),             // 2: airuntime.v1.RunEventType
-	(RunState)(0),                 // 3: airuntime.v1.RunState
-	(*StartRunRequest)(nil),       // 4: airuntime.v1.StartRunRequest
-	(*StartRunResponse)(nil),      // 5: airuntime.v1.StartRunResponse
-	(*StreamRunRequest)(nil),      // 6: airuntime.v1.StreamRunRequest
-	(*StreamRunResponse)(nil),     // 7: airuntime.v1.StreamRunResponse
-	(*RunEvent)(nil),              // 8: airuntime.v1.RunEvent
-	(*GetRunRequest)(nil),         // 9: airuntime.v1.GetRunRequest
-	(*GetRunResponse)(nil),        // 10: airuntime.v1.GetRunResponse
-	(*Run)(nil),                   // 11: airuntime.v1.Run
-	(*timestamppb.Timestamp)(nil), // 12: google.protobuf.Timestamp
-	(*fieldmaskpb.FieldMask)(nil), // 13: google.protobuf.FieldMask
+	(CapabilityKind)(0),             // 0: airuntime.v1.CapabilityKind
+	(SideEffectClass)(0),            // 1: airuntime.v1.SideEffectClass
+	(RunEventType)(0),               // 2: airuntime.v1.RunEventType
+	(RunState)(0),                   // 3: airuntime.v1.RunState
+	(*StartRunRequest)(nil),         // 4: airuntime.v1.StartRunRequest
+	(*StartRunResponse)(nil),        // 5: airuntime.v1.StartRunResponse
+	(*StreamRunRequest)(nil),        // 6: airuntime.v1.StreamRunRequest
+	(*StreamRunResponse)(nil),       // 7: airuntime.v1.StreamRunResponse
+	(*RunEvent)(nil),                // 8: airuntime.v1.RunEvent
+	(*GetRunRequest)(nil),           // 9: airuntime.v1.GetRunRequest
+	(*GetRunResponse)(nil),          // 10: airuntime.v1.GetRunResponse
+	(*Run)(nil),                     // 11: airuntime.v1.Run
+	(*CancelRunRequest)(nil),        // 12: airuntime.v1.CancelRunRequest
+	(*CancelRunResponse)(nil),       // 13: airuntime.v1.CancelRunResponse
+	(*ResolveApprovalRequest)(nil),  // 14: airuntime.v1.ResolveApprovalRequest
+	(*ResolveApprovalResponse)(nil), // 15: airuntime.v1.ResolveApprovalResponse
+	(*timestamppb.Timestamp)(nil),   // 16: google.protobuf.Timestamp
+	(*fieldmaskpb.FieldMask)(nil),   // 17: google.protobuf.FieldMask
 }
 var file_airuntime_v1_run_proto_depIdxs = []int32{
 	0,  // 0: airuntime.v1.StartRunRequest.requirement_kind:type_name -> airuntime.v1.CapabilityKind
@@ -1202,19 +1490,23 @@ var file_airuntime_v1_run_proto_depIdxs = []int32{
 	0,  // 2: airuntime.v1.StartRunRequest.available_capability_kinds:type_name -> airuntime.v1.CapabilityKind
 	8,  // 3: airuntime.v1.StreamRunResponse.event:type_name -> airuntime.v1.RunEvent
 	2,  // 4: airuntime.v1.RunEvent.type:type_name -> airuntime.v1.RunEventType
-	12, // 5: airuntime.v1.RunEvent.occurred_at:type_name -> google.protobuf.Timestamp
-	13, // 6: airuntime.v1.GetRunRequest.field_mask:type_name -> google.protobuf.FieldMask
+	16, // 5: airuntime.v1.RunEvent.occurred_at:type_name -> google.protobuf.Timestamp
+	17, // 6: airuntime.v1.GetRunRequest.field_mask:type_name -> google.protobuf.FieldMask
 	11, // 7: airuntime.v1.GetRunResponse.run:type_name -> airuntime.v1.Run
 	3,  // 8: airuntime.v1.Run.state:type_name -> airuntime.v1.RunState
-	12, // 9: airuntime.v1.Run.occurred_at:type_name -> google.protobuf.Timestamp
+	16, // 9: airuntime.v1.Run.occurred_at:type_name -> google.protobuf.Timestamp
 	4,  // 10: airuntime.v1.RunService.StartRun:input_type -> airuntime.v1.StartRunRequest
 	6,  // 11: airuntime.v1.RunService.StreamRun:input_type -> airuntime.v1.StreamRunRequest
 	9,  // 12: airuntime.v1.RunService.GetRun:input_type -> airuntime.v1.GetRunRequest
-	5,  // 13: airuntime.v1.RunService.StartRun:output_type -> airuntime.v1.StartRunResponse
-	7,  // 14: airuntime.v1.RunService.StreamRun:output_type -> airuntime.v1.StreamRunResponse
-	10, // 15: airuntime.v1.RunService.GetRun:output_type -> airuntime.v1.GetRunResponse
-	13, // [13:16] is the sub-list for method output_type
-	10, // [10:13] is the sub-list for method input_type
+	12, // 13: airuntime.v1.RunService.CancelRun:input_type -> airuntime.v1.CancelRunRequest
+	14, // 14: airuntime.v1.RunService.ResolveApproval:input_type -> airuntime.v1.ResolveApprovalRequest
+	5,  // 15: airuntime.v1.RunService.StartRun:output_type -> airuntime.v1.StartRunResponse
+	7,  // 16: airuntime.v1.RunService.StreamRun:output_type -> airuntime.v1.StreamRunResponse
+	10, // 17: airuntime.v1.RunService.GetRun:output_type -> airuntime.v1.GetRunResponse
+	13, // 18: airuntime.v1.RunService.CancelRun:output_type -> airuntime.v1.CancelRunResponse
+	15, // 19: airuntime.v1.RunService.ResolveApproval:output_type -> airuntime.v1.ResolveApprovalResponse
+	15, // [15:20] is the sub-list for method output_type
+	10, // [10:15] is the sub-list for method input_type
 	10, // [10:10] is the sub-list for extension type_name
 	10, // [10:10] is the sub-list for extension extendee
 	0,  // [0:10] is the sub-list for field type_name
@@ -1232,7 +1524,7 @@ func file_airuntime_v1_run_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: file_airuntime_v1_run_proto_rawDesc,
 			NumEnums:      4,
-			NumMessages:   8,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

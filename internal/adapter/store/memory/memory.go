@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/airuntime/platform/internal/app/ports"
+	"github.com/airuntime/platform/internal/app/workflowexec"
 	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/conversation"
 	"github.com/airuntime/platform/internal/domain/execution"
@@ -48,6 +49,7 @@ type Store struct {
 	runGraphSeq   map[string]int64 // run_id -> last graph_seq
 	instHistSeq   map[string]int64 // instance_id -> last history_seq
 	runPrincipals map[runKey]shared.Principal
+	runInstances  map[runKey]string
 	outbox        []*outboxRow
 	outboxSeq     int64
 	auditRecords  []audit.Record
@@ -66,6 +68,7 @@ func New(observers ...ports.GraphCommitObserver) *Store {
 		runGraphSeq:   make(map[string]int64),
 		instHistSeq:   make(map[string]int64),
 		runPrincipals: make(map[runKey]shared.Principal),
+		runInstances:  make(map[runKey]string),
 		observers:     observers,
 		workflowWaits: make(map[waitKey]ports.WorkflowWait),
 		waitResolved:  make(map[waitKey]bool),
@@ -195,6 +198,7 @@ type txn struct {
 	stagedEvents     []ports.Event
 	stagedAudit      []audit.Record
 	stagedPrincipals map[runKey]shared.Principal
+	stagedInstances  map[runKey]string
 	stagedTasks      []ports.WorkflowTask
 	stagedWaits      map[waitKey]ports.WorkflowWait
 	stagedResolved   map[waitKey]bool
@@ -222,6 +226,9 @@ func (t *txn) commit() {
 	s.auditRecords = append(s.auditRecords, t.stagedAudit...)
 	for k, v := range t.stagedPrincipals {
 		s.runPrincipals[k] = v
+	}
+	for k, v := range t.stagedInstances {
+		s.runInstances[k] = v
 	}
 	s.workflowTasks = append(s.workflowTasks, t.stagedTasks...)
 	for k, v := range t.stagedWaits {
@@ -329,6 +336,12 @@ func (t *txn) OpenRun(ctx context.Context, ec *execctx.ExecutionContext, run por
 		t.stagedPrincipals = make(map[runKey]shared.Principal)
 	}
 	t.stagedPrincipals[runKey{tenant: t.tenant, id: run.ID}] = ec.Principal()
+	if run.WorkflowInstanceID != "" {
+		if t.stagedInstances == nil {
+			t.stagedInstances = make(map[runKey]string)
+		}
+		t.stagedInstances[runKey{tenant: t.tenant, id: run.ID}] = run.WorkflowInstanceID
+	}
 	return nil
 }
 
@@ -345,6 +358,41 @@ func (s *Store) RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, 
 		return shared.Principal{}, perr.New(perr.NotFound, "RUN_NOT_FOUND")
 	}
 	return p, nil
+}
+
+// RunWorkflowInstance reads back the workflow instance id OpenRun staged,
+// when the run acquired one. A run that exists (has a principal) but
+// never acquired a durable instance returns ("", nil), mirroring the
+// Postgres adapter's NULL-column case.
+func (s *Store) RunWorkflowInstance(ctx context.Context, ec *execctx.ExecutionContext, runID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := runKey{tenant: ec.Tenant().String(), id: runID}
+	if _, ok := s.runPrincipals[key]; !ok {
+		return "", perr.New(perr.NotFound, "RUN_NOT_FOUND")
+	}
+	return s.runInstances[key], nil
+}
+
+// Wait implements workflowexec.WaitReader — a real, non-test adapter
+// method (like postgres.WorkflowReader.Wait), letting the memory store
+// serve as a full workflowexec.Service backend for tests/tools that want
+// one without real Postgres. Deliberately NOT tenant-scoped by key
+// (workflowWaits is keyed by instance+node only, matching Increment 9's
+// own txn.Resolve reasoning) — a caller already knows which instance it
+// is operating on.
+func (s *Store) Wait(ctx context.Context, ec *execctx.ExecutionContext, instanceID, nodeID string) (workflowexec.WaitInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := waitKey{instanceID: instanceID, nodeID: nodeID}
+	w, ok := s.workflowWaits[key]
+	if !ok {
+		return workflowexec.WaitInfo{}, perr.New(perr.NotFound, "WORKFLOW_WAIT_NOT_FOUND")
+	}
+	return workflowexec.WaitInfo{
+		Kind: w.Kind, CorrelationKey: w.CorrelationKey, FireAt: w.FireAt,
+		Detail: w.Detail, Resolved: s.waitResolved[key],
+	}, nil
 }
 
 // GraphAppender: allocate sequences from the (staged-over-committed) counters.

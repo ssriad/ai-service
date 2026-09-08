@@ -12,6 +12,7 @@ import (
 	"github.com/airuntime/platform/internal/app/ports"
 	apprun "github.com/airuntime/platform/internal/app/run"
 	appstream "github.com/airuntime/platform/internal/app/stream"
+	appworkflowexec "github.com/airuntime/platform/internal/app/workflowexec"
 	"github.com/airuntime/platform/internal/domain/capability"
 	execdom "github.com/airuntime/platform/internal/domain/execution"
 	"github.com/airuntime/platform/internal/domain/model"
@@ -31,19 +32,24 @@ type RunServer struct {
 	orchestrator  *apporchestrator.Service
 	stream        *appstream.Service
 	runs          *apprun.Service
+	workflowExec  *appworkflowexec.Service
 	platformAudit ports.PlatformAuditWriter
 	obs           obs.Facilities
 }
 
-// NewRunServer wires the adapter to the orchestrator, streaming, and
-// run-read services. orchestrator may be nil — StartRun is then
-// unavailable ([20 §14] "a service the deployment does not run returns
-// Unimplemented," matching how a deployment without NATS_URL leaves the
-// entire plugin host absent rather than serving a partial surface).
-// platformAudit records the [23 §3.8] auth-decision denial contextFrom can
-// itself produce (no tenant claim resolved at all — [A5 §4.8b], [ADR-0043]).
-func NewRunServer(orchestrator *apporchestrator.Service, stream *appstream.Service, runs *apprun.Service, platformAudit ports.PlatformAuditWriter, o obs.Facilities) *RunServer {
-	return &RunServer{orchestrator: orchestrator, stream: stream, runs: runs, platformAudit: platformAudit, obs: o}
+// NewRunServer wires the adapter to the orchestrator, streaming, run-read,
+// and workflow-executor services. orchestrator may be nil — StartRun is
+// then unavailable ([20 §14] "a service the deployment does not run
+// returns Unimplemented," matching how a deployment without NATS_URL
+// leaves the entire plugin host absent rather than serving a partial
+// surface). workflowExec may be nil the same way — CancelRun/
+// ResolveApproval are then unavailable, matching a deployment with no
+// durable-workflow support configured. platformAudit records the
+// [23 §3.8] auth-decision denial contextFrom can itself produce (no
+// tenant claim resolved at all — [A5 §4.8b], [ADR-0043]).
+func NewRunServer(orchestrator *apporchestrator.Service, stream *appstream.Service, runs *apprun.Service,
+	workflowExec *appworkflowexec.Service, platformAudit ports.PlatformAuditWriter, o obs.Facilities) *RunServer {
+	return &RunServer{orchestrator: orchestrator, stream: stream, runs: runs, workflowExec: workflowExec, platformAudit: platformAudit, obs: o}
 }
 
 // Register attaches the service to a gRPC server.
@@ -214,6 +220,42 @@ func (s *RunServer) GetRun(ctx context.Context, req *airuntimev1.GetRunRequest) 
 		return nil, toStatus(ec, err)
 	}
 	return &airuntimev1.GetRunResponse{Run: applyRunMask(toWireRun(req.GetRunId(), snap), req.GetFieldMask())}, nil
+}
+
+// CancelRun cancels a run's durable workflow instance ([07 §3.14] Cancel
+// mode). Pure transport: build the ExecutionContext, invoke
+// workflowexec.Service.CancelRun, map the outcome. See that method's own
+// doc comment for this increment's exact scope (only a currently-Waiting
+// node cancels immediately; a running one returns Unimplemented).
+func (s *RunServer) CancelRun(ctx context.Context, req *airuntimev1.CancelRunRequest) (*airuntimev1.CancelRunResponse, error) {
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "CancelRun")
+	if err != nil {
+		return nil, toStatus(nil, err)
+	}
+	if s.workflowExec == nil {
+		return nil, toStatus(ec, perr.New(perr.Unimplemented, "CANCEL_RUN_NOT_CONFIGURED"))
+	}
+	if err := s.workflowExec.CancelRun(ctx, ec, req.GetRunId(), req.GetReason()); err != nil {
+		return nil, toStatus(ec, err)
+	}
+	return &airuntimev1.CancelRunResponse{Cancelled: true}, nil
+}
+
+// ResolveApproval delivers a human decision on a wait_approval node
+// ([09 §3.9.1]) — pure transport over
+// workflowexec.Service.ResolveApprovalForRun.
+func (s *RunServer) ResolveApproval(ctx context.Context, req *airuntimev1.ResolveApprovalRequest) (*airuntimev1.ResolveApprovalResponse, error) {
+	ec, err := auditedContext(ctx, s.platformAudit, s.obs, "ResolveApproval")
+	if err != nil {
+		return nil, toStatus(nil, err)
+	}
+	if s.workflowExec == nil {
+		return nil, toStatus(ec, perr.New(perr.Unimplemented, "RESOLVE_APPROVAL_NOT_CONFIGURED"))
+	}
+	if err := s.workflowExec.ResolveApprovalForRun(ctx, ec, req.GetRunId(), req.GetStepId(), req.GetApproved(), req.GetApprover()); err != nil {
+		return nil, toStatus(ec, err)
+	}
+	return &airuntimev1.ResolveApprovalResponse{Resumed: req.GetApproved()}, nil
 }
 
 // toWireRun maps a derived run snapshot onto the wire contract. The snapshot is

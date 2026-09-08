@@ -60,6 +60,8 @@ Seven services were the original catalogue; §3.2 and §3.3 each resolve a gap t
 
 ⇊ = server-streaming.
 
+**Implementation status (2026-09-08):** `CancelRun`/`ResolveApproval` are real, calling [07]'s workflow executor (`internal/app/workflowexec.Service.CancelRun`/`ResolveApprovalForRun`) via `runs.workflow_instance_id` ([07 §3.13]). `ResolveApproval` is complete for its documented shape. `CancelRun` implements ONLY the case [07 §3.14] itself calls immediate — a currently-`Waiting` node. A run whose instance has a `Scheduled`/`Running` node returns `Unimplemented`: cooperative signal-and-grace-period cancellation of in-flight work, and compensation, are real, separate mechanisms not yet built ([07 §3.11] compensation is named later-phase in that document's own scoping). `StartInstance`/generic `SignalInstance`/`QueryInstance`/`GetHistory`/`ScheduleWorkflow` from [07 §3.16]'s own "generic API" are NOT exposed as a public surface — that section describes the engine's own conceptual API; the platform's actual public surface routes durable-workflow operations through `RunService` only, a decision recorded here rather than in [07] itself.
+
 ### 3.1 `DiagnosticsService` — resolving [ARCHITECTURE-REVIEW F7] and [23 Q3]
 
 [23 §3.13] specifies eight production diagnostic capabilities; [23 Q3] left their surface undecided; [04 §3.8] states the internal gRPC surface is empty. An operator console would have needed a service, contradicting that.

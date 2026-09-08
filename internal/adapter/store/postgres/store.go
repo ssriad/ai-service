@@ -135,6 +135,33 @@ func (s *Store) RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, 
 	return p, nil
 }
 
+// RunWorkflowInstance reads runs.workflow_instance_id — NULL (returned as
+// "") for a run that never acquired a durable instance, a real NotFound
+// for a run id that does not exist at all.
+func (s *Store) RunWorkflowInstance(ctx context.Context, ec *execctx.ExecutionContext, runID string) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", perr.New(perr.Unavailable, "TX_BEGIN_FAILED")
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := bindTenant(ctx, tx, ec); err != nil {
+		return "", err
+	}
+
+	var instanceID *string
+	err = tx.QueryRow(ctx, `SELECT workflow_instance_id FROM runs WHERE id = $1`, runID).Scan(&instanceID)
+	if err != nil {
+		if err == pgx.ErrNoRows {
+			return "", perr.New(perr.NotFound, "RUN_NOT_FOUND")
+		}
+		return "", perr.New(perr.Unavailable, "RUN_WORKFLOW_INSTANCE_READ_FAILED")
+	}
+	if instanceID == nil {
+		return "", nil
+	}
+	return *instanceID, nil
+}
+
 func (s *Store) readNodes(ctx context.Context, ec *execctx.ExecutionContext, sql string, key string) ([]execdom.Node, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

@@ -1,7 +1,7 @@
 // RunService is the primary execution surface ([20 §3]), a PUBLIC T1 service.
-// This increment defines StartRun, StreamRun, and GetRun; CancelRun and
-// ResolveApproval are specified in the catalogue and added additively in their
-// own increments.
+// StartRun, StreamRun, and GetRun were the initial increment; CancelRun and
+// ResolveApproval are this increment's own additive completion of the
+// catalogue.
 //
 // StreamRun is server-streaming ([20 §5]). The stream is a PROJECTION of the
 // authoritative Execution Graph ([16 §3.1.2], [ADR-0021]): every event derives
@@ -30,9 +30,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	RunService_StartRun_FullMethodName  = "/airuntime.v1.RunService/StartRun"
-	RunService_StreamRun_FullMethodName = "/airuntime.v1.RunService/StreamRun"
-	RunService_GetRun_FullMethodName    = "/airuntime.v1.RunService/GetRun"
+	RunService_StartRun_FullMethodName        = "/airuntime.v1.RunService/StartRun"
+	RunService_StreamRun_FullMethodName       = "/airuntime.v1.RunService/StreamRun"
+	RunService_GetRun_FullMethodName          = "/airuntime.v1.RunService/GetRun"
+	RunService_CancelRun_FullMethodName       = "/airuntime.v1.RunService/CancelRun"
+	RunService_ResolveApproval_FullMethodName = "/airuntime.v1.RunService/ResolveApproval"
 )
 
 // RunServiceClient is the client API for RunService service.
@@ -63,6 +65,29 @@ type RunServiceClient interface {
 	// retained window ([16 §3.11], [20 §15]): the progressive view is gone but
 	// the outcome and detail are not. A read: no idempotency key ([20 §4.1]).
 	GetRun(ctx context.Context, in *GetRunRequest, opts ...grpc.CallOption) (*GetRunResponse, error)
+	// CancelRun cancels a run's durable workflow instance ([07 §3.14] Cancel
+	// mode — cooperative, distinct from the operator-only Terminate mode
+	// this RPC does not expose). This increment implements ONLY the case
+	// [07 §3.14] itself calls immediate: a currently-Waiting node (nothing
+	// in-flight to signal or grace-period). A run whose instance has a
+	// Scheduled/Running node returns Unimplemented
+	// (WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED) — cooperative
+	// signal-and-grace-period cancellation of running work, and
+	// compensation, are real, separate mechanisms not yet built ([07 §3.11]
+	// compensation is named later-phase). idempotency_key is optional
+	// ([20 §4.1] "Cancel*: Optional — naturally idempotent by target
+	// state").
+	CancelRun(ctx context.Context, in *CancelRunRequest, opts ...grpc.CallOption) (*CancelRunResponse, error)
+	// ResolveApproval delivers a human decision on a wait_approval node
+	// ([09 §3.9.1]) — the unary RPC mid-stream client input is served
+	// through, rather than bidirectional streaming ([20 §5] "the only use
+	// case has a simpler shape"). idempotency_key is REQUIRED ([20 §4.1]
+	// "Also bound to the argument digest") — the digest itself is not a
+	// request field: it was already bound at request time ([09 §3.9.1]
+	// Binding), and this RPC does not let the caller submit a different
+	// one — approving means approving exactly what was recorded, nothing
+	// this RPC re-negotiates.
+	ResolveApproval(ctx context.Context, in *ResolveApprovalRequest, opts ...grpc.CallOption) (*ResolveApprovalResponse, error)
 }
 
 type runServiceClient struct {
@@ -112,6 +137,26 @@ func (c *runServiceClient) GetRun(ctx context.Context, in *GetRunRequest, opts .
 	return out, nil
 }
 
+func (c *runServiceClient) CancelRun(ctx context.Context, in *CancelRunRequest, opts ...grpc.CallOption) (*CancelRunResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelRunResponse)
+	err := c.cc.Invoke(ctx, RunService_CancelRun_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *runServiceClient) ResolveApproval(ctx context.Context, in *ResolveApprovalRequest, opts ...grpc.CallOption) (*ResolveApprovalResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveApprovalResponse)
+	err := c.cc.Invoke(ctx, RunService_ResolveApproval_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RunServiceServer is the server API for RunService service.
 // All implementations must embed UnimplementedRunServiceServer
 // for forward compatibility.
@@ -140,6 +185,29 @@ type RunServiceServer interface {
 	// retained window ([16 §3.11], [20 §15]): the progressive view is gone but
 	// the outcome and detail are not. A read: no idempotency key ([20 §4.1]).
 	GetRun(context.Context, *GetRunRequest) (*GetRunResponse, error)
+	// CancelRun cancels a run's durable workflow instance ([07 §3.14] Cancel
+	// mode — cooperative, distinct from the operator-only Terminate mode
+	// this RPC does not expose). This increment implements ONLY the case
+	// [07 §3.14] itself calls immediate: a currently-Waiting node (nothing
+	// in-flight to signal or grace-period). A run whose instance has a
+	// Scheduled/Running node returns Unimplemented
+	// (WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED) — cooperative
+	// signal-and-grace-period cancellation of running work, and
+	// compensation, are real, separate mechanisms not yet built ([07 §3.11]
+	// compensation is named later-phase). idempotency_key is optional
+	// ([20 §4.1] "Cancel*: Optional — naturally idempotent by target
+	// state").
+	CancelRun(context.Context, *CancelRunRequest) (*CancelRunResponse, error)
+	// ResolveApproval delivers a human decision on a wait_approval node
+	// ([09 §3.9.1]) — the unary RPC mid-stream client input is served
+	// through, rather than bidirectional streaming ([20 §5] "the only use
+	// case has a simpler shape"). idempotency_key is REQUIRED ([20 §4.1]
+	// "Also bound to the argument digest") — the digest itself is not a
+	// request field: it was already bound at request time ([09 §3.9.1]
+	// Binding), and this RPC does not let the caller submit a different
+	// one — approving means approving exactly what was recorded, nothing
+	// this RPC re-negotiates.
+	ResolveApproval(context.Context, *ResolveApprovalRequest) (*ResolveApprovalResponse, error)
 	mustEmbedUnimplementedRunServiceServer()
 }
 
@@ -158,6 +226,12 @@ func (UnimplementedRunServiceServer) StreamRun(*StreamRunRequest, grpc.ServerStr
 }
 func (UnimplementedRunServiceServer) GetRun(context.Context, *GetRunRequest) (*GetRunResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetRun not implemented")
+}
+func (UnimplementedRunServiceServer) CancelRun(context.Context, *CancelRunRequest) (*CancelRunResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CancelRun not implemented")
+}
+func (UnimplementedRunServiceServer) ResolveApproval(context.Context, *ResolveApprovalRequest) (*ResolveApprovalResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ResolveApproval not implemented")
 }
 func (UnimplementedRunServiceServer) mustEmbedUnimplementedRunServiceServer() {}
 func (UnimplementedRunServiceServer) testEmbeddedByValue()                    {}
@@ -227,6 +301,42 @@ func _RunService_GetRun_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RunService_CancelRun_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelRunRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RunServiceServer).CancelRun(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RunService_CancelRun_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RunServiceServer).CancelRun(ctx, req.(*CancelRunRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RunService_ResolveApproval_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveApprovalRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RunServiceServer).ResolveApproval(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RunService_ResolveApproval_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RunServiceServer).ResolveApproval(ctx, req.(*ResolveApprovalRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RunService_ServiceDesc is the grpc.ServiceDesc for RunService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -241,6 +351,14 @@ var RunService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRun",
 			Handler:    _RunService_GetRun_Handler,
+		},
+		{
+			MethodName: "CancelRun",
+			Handler:    _RunService_CancelRun_Handler,
+		},
+		{
+			MethodName: "ResolveApproval",
+			Handler:    _RunService_ResolveApproval_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

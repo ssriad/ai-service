@@ -53,6 +53,7 @@ import (
 	"github.com/airuntime/platform/internal/app/ports"
 	apptoolexec "github.com/airuntime/platform/internal/app/toolexec"
 	"github.com/airuntime/platform/internal/domain/approval"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/execution"
 	"github.com/airuntime/platform/internal/domain/plan"
@@ -60,7 +61,23 @@ import (
 	"github.com/airuntime/platform/internal/domain/workflow"
 	perr "github.com/airuntime/platform/internal/platform/errors"
 	"github.com/airuntime/platform/internal/platform/execctx"
+	"github.com/airuntime/platform/internal/platform/ids"
 	"github.com/airuntime/platform/internal/platform/obs"
+)
+
+// ScopeCancelRun / ScopeResolveApproval are the authorization scopes
+// required for RunService's own CancelRun/ResolveApproval RPCs ([20 §3],
+// [18 §3.4]) — deny by default, checked by THIS service, never assumed by
+// the transport, mirroring internal/app/orchestrator.ScopeStartRun's own
+// discipline exactly. Not checked by CancelInstance/ResumeApproval
+// themselves: those are also called with a tenant-bound but
+// principal-less bootstrap context by the timer poller and the
+// JetStream task consumer, which have no caller principal to check a
+// scope against — enforcement belongs at the RPC-facing entry point
+// where a real principal exists.
+const (
+	ScopeCancelRun       = "run.cancel"
+	ScopeResolveApproval = "run.approve"
 )
 
 // InstanceInfo is a workflow instance's own durable metadata — NOT its
@@ -699,6 +716,160 @@ func (s *Service) recordFailure(ctx context.Context, li loadedInstance, ec *exec
 	return s.reloadAndAdvance(ctx, li)
 }
 
+// CancelRun is RunService.CancelRun's ([20 §3]) application-layer
+// counterpart: resolve the run's acquired workflow instance ([07 §3.13]
+// "a Run acquires a workflow instance when it needs durability," runs.
+// workflow_instance_id) and cancel it. Returns
+// WORKFLOWEXEC_RUN_HAS_NO_WORKFLOW_INSTANCE for a run that never
+// acquired one (e.g. a Direct-dispatch StartRun) — there is nothing this
+// package governs to cancel; the caller's own CancelRun-equivalent for a
+// non-durable run is a different, existing mechanism this package does
+// not touch. ec is the REAL, tenant-and-principal-bound caller context
+// ([18 §3.4]) — unlike CancelInstance's own bootstrapEC parameter (a
+// principal-less System context the timer poller/task consumer supply),
+// this is an RPC-facing entry point where a real principal exists and
+// must be checked.
+func (s *Service) CancelRun(ctx context.Context, ec *execctx.ExecutionContext, runID, reason string) error {
+	if !ec.Principal().HasScope(ScopeCancelRun) {
+		s.auditAuthDenial(ctx, ec, "CancelRun", ScopeCancelRun, runID)
+		return perr.New(perr.Denied, "SCOPE_REQUIRED", perr.I("scope", ScopeCancelRun))
+	}
+	instanceID, err := s.runs.RunWorkflowInstance(ctx, ec, runID)
+	if err != nil {
+		return err
+	}
+	if instanceID == "" {
+		return perr.New(perr.FailedPrecondition, "WORKFLOWEXEC_RUN_HAS_NO_WORKFLOW_INSTANCE", perr.I("run_id", runID))
+	}
+	return s.CancelInstance(ctx, ec, instanceID, reason)
+}
+
+// ResolveApprovalForRun is RunService.ResolveApproval's ([20 §3])
+// application-layer counterpart — the same run->instance resolution
+// CancelRun above uses, then ResumeApproval. ec is the real caller
+// context, same reasoning as CancelRun's own doc comment.
+func (s *Service) ResolveApprovalForRun(ctx context.Context, ec *execctx.ExecutionContext, runID, stepID string, approved bool, approver string) error {
+	if !ec.Principal().HasScope(ScopeResolveApproval) {
+		s.auditAuthDenial(ctx, ec, "ResolveApproval", ScopeResolveApproval, runID)
+		return perr.New(perr.Denied, "SCOPE_REQUIRED", perr.I("scope", ScopeResolveApproval))
+	}
+	instanceID, err := s.runs.RunWorkflowInstance(ctx, ec, runID)
+	if err != nil {
+		return err
+	}
+	if instanceID == "" {
+		return perr.New(perr.FailedPrecondition, "WORKFLOWEXEC_RUN_HAS_NO_WORKFLOW_INSTANCE", perr.I("run_id", runID))
+	}
+	return s.ResumeApproval(ctx, ec, instanceID, stepID, approved, approver)
+}
+
+// auditAuthDenial records a scope-denial as an auth_decision audit fact
+// ([23 §3.8], [18 I15]: denials MUST be audited as completely as
+// approvals) — mirrors internal/app/orchestrator.Service's own
+// auditAuthDecision exactly.
+func (s *Service) auditAuthDenial(ctx context.Context, ec *execctx.ExecutionContext, rpc, scope, runID string) {
+	err := s.uow.Do(ctx, ec, func(tx ports.Tx) error {
+		return tx.Audit().Record(ctx, ec, audit.Record{
+			ID:            ids.New("aud"),
+			EventType:     audit.EventAuthDecision,
+			Actor:         audit.Actor{Subject: ec.Principal().Subject, AssertedBy: ec.Principal().AssertedBy},
+			Decision:      audit.Deny,
+			Resource:      map[string]string{"rpc": rpc, "scope": scope, "run_id": runID},
+			Detail:        map[string]string{"reason": "scope_required"},
+			RunID:         runID,
+			CorrelationID: ec.Correlation(),
+			OccurredAt:    ec.Clock().Now(),
+		})
+	})
+	if err != nil {
+		s.obs.Log.Error(ctx, ec, "workflowexec.audit_write_failed", obs.F("event_type", string(audit.EventAuthDecision)))
+	}
+}
+
+// CancelInstance implements the ONE case [07 §3.14]'s Cancel mode can
+// resolve immediately with what this milestone has built: a currently-
+// Waiting node ("Waiting nodes resolve immediately," no in-flight work
+// to signal or grace-period). A Scheduled/Running node needs the OTHER
+// half of Cancel this method deliberately does not implement — "signalled
+// and given a grace period," which requires a real signal-delivery
+// mechanism to whatever is executing, and "compensation runs if
+// requested," which requires the compensation mechanism [07 §3.11] names
+// as later-phase — so cancelling a running instance returns a distinct,
+// honest WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED rather than
+// silently no-op'ing or pretending to stop work it cannot actually reach.
+//
+// findWaitingNode assumes at most one node is Waiting at a time — true
+// for every definition shape this milestone executes (no parallel/fan_out
+// dispatch yet, [07 advance.go]'s own named scope). More than one Waiting
+// node is a real, reported error, not a guess at which one the caller meant.
+func (s *Service) CancelInstance(ctx context.Context, bootstrapEC *execctx.ExecutionContext, instanceID, reason string) error {
+	li, err := s.load(ctx, bootstrapEC, instanceID)
+	if err != nil {
+		return err
+	}
+	nodeID, ok, err := findWaitingNode(li)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return perr.New(perr.Unimplemented, "WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED")
+	}
+
+	w, err := s.waits.Wait(ctx, li.tenantEC, instanceID, nodeID)
+	if err != nil {
+		return err
+	}
+	if w.Resolved {
+		return perr.New(perr.FailedPrecondition, "WORKFLOWEXEC_WAIT_ALREADY_RESOLVED", perr.I("node_id", nodeID))
+	}
+
+	cancelledPayload, err := json.Marshal(nodeCompletionPayload{
+		NodeID: nodeID, ToState: string(workflow.NodeStateCancelled), FailureCode: reason,
+	})
+	if err != nil {
+		return perr.New(perr.Internal, "WORKFLOWEXEC_PAYLOAD_ENCODE_FAILED")
+	}
+	cancelDetail, err := json.Marshal(struct {
+		Cancelled bool   `json:"cancelled"`
+		Reason    string `json:"reason,omitempty"`
+	}{Cancelled: true, Reason: reason})
+	if err != nil {
+		return perr.New(perr.Internal, "WORKFLOWEXEC_PAYLOAD_ENCODE_FAILED")
+	}
+	return s.uow.Do(ctx, li.tenantEC, func(tx ports.Tx) error {
+		if err := tx.WorkflowWaits().Resolve(ctx, li.tenantEC, instanceID, nodeID, cancelDetail); err != nil {
+			return err
+		}
+		_, err := tx.Graph().Append(ctx, li.tenantEC, ports.AppendNode{
+			RunID: li.info.OriginatingRunID, WorkflowInstanceID: instanceID,
+			Type: execution.NodeCancelled, Stage: "workflow_execution", ReplayRelevant: true, Payload: cancelledPayload,
+		})
+		return err
+	})
+}
+
+// findWaitingNode scans the folded state for the one node currently
+// Waiting. Returns ok=false, no error, when nothing is waiting (the
+// caller then knows to report the Running-node-not-supported case
+// instead of a stale/missing-node error).
+func findWaitingNode(li loadedInstance) (nodeID string, ok bool, err error) {
+	var found workflow.NodeID
+	count := 0
+	for id, exec := range li.states {
+		if exec.State() == workflow.NodeStateWaiting {
+			found = id
+			count++
+		}
+	}
+	if count == 0 {
+		return "", false, nil
+	}
+	if count > 1 {
+		return "", false, perr.New(perr.Internal, "WORKFLOWEXEC_MULTIPLE_WAITING_NODES", perr.I("instance_id", instanceIDOf(li)))
+	}
+	return string(found), true, nil
+}
+
 // ResumeApproval records a human decision on a wait_approval node
 // ([09 §3.9.1]) and, if approved, resumes the instance. approved=false
 // covers both an explicit rejection and an operator-asserted invalidation
@@ -753,7 +924,10 @@ func (s *Service) ResumeApproval(ctx context.Context, bootstrapEC *execctx.Execu
 // instance"). Content-based matching vs. exact-key matching is [07 §7]'s
 // own OPEN question (Q5, owner "Platform," not yet decided) — this method
 // implements exact-key only, the documented safe default, and does not
-// guess at the open question's resolution.
+// guess at the open question's resolution. payload MUST be valid JSON —
+// it is stored verbatim into workflow_waits.detail (JSONB, migration
+// 0012); a caller with a non-JSON event payload must wrap it (e.g. as a
+// JSON string) before calling.
 func (s *Service) ResumeEvent(ctx context.Context, bootstrapEC *execctx.ExecutionContext, instanceID, nodeID string, payload []byte) error {
 	li, err := s.load(ctx, bootstrapEC, instanceID)
 	if err != nil {

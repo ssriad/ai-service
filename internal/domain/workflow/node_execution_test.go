@@ -83,6 +83,7 @@ func TestNodeExecution_LegalTransitionsSucceed(t *testing.T) {
 		{"Ready_Wait", NodeStateReady, NodeExecution.Wait, NodeStateWaiting},
 		{"Waiting_ConditionMet", NodeStateWaiting, NodeExecution.ConditionMet, NodeStateReady},
 		{"Waiting_Fail", NodeStateWaiting, NodeExecution.Fail, NodeStateFailed},
+		{"Waiting_Cancel", NodeStateWaiting, NodeExecution.Cancel, NodeStateCancelled},
 		{"Scheduled_StartRunning", NodeStateScheduled, NodeExecution.StartRunning, NodeStateRunning},
 		{"Running_Complete", NodeStateRunning, NodeExecution.Complete, NodeStateCompleted},
 		{"Running_Fail", NodeStateRunning, NodeExecution.Fail, NodeStateFailed},

@@ -225,10 +225,11 @@ func main() {
 	// (migration 0013's own reasoning) — "absence, not a disabled flag"
 	// on all four.
 	stopWorkflowExecutor := func() {}
+	var workflowExecSvc *workflowexec.Service
 	if hostServer != nil && pgPool != nil && cfg.natsURL != "" && cfg.relayDatabaseURL != "" {
 		execCtx, stop := context.WithCancel(ctx)
 		stopWorkflowExecutor = stop
-		startWorkflowExecutor(execCtx, cfg, st, capRegistry, toolExecSvc, pgPool, facilities)
+		workflowExecSvc = startWorkflowExecutor(execCtx, cfg, st, capRegistry, toolExecSvc, pgPool, facilities)
 		log.Printf("workflow executor configured")
 	}
 	defer stopWorkflowExecutor()
@@ -248,11 +249,15 @@ func main() {
 	interceptors := grpcapi.NewInterceptors(facilities, cfg.idempotencyDeadline, map[string]bool{
 		airuntimev1.ConversationService_CreateConversation_FullMethodName: true,
 		airuntimev1.RunService_StartRun_FullMethodName:                    true,
+		// [20 §4.1] "ResolveApproval: Required — Also bound to the
+		// argument digest" — CancelRun is deliberately absent from this
+		// set ("Cancel*: Optional — naturally idempotent by target state").
+		airuntimev1.RunService_ResolveApproval_FullMethodName: true,
 	}, authConfig)
 
 	g := grpc.NewServer(interceptors.ServerOptions()...)
 	grpcapi.NewConversationServer(convSvc, platformAudit, facilities).Register(g)
-	grpcapi.NewRunServer(orchestratorSvc, streamSvc, runSvc, platformAudit, facilities).Register(g)
+	grpcapi.NewRunServer(orchestratorSvc, streamSvc, runSvc, workflowExecSvc, platformAudit, facilities).Register(g)
 	grpcapi.NewAuditServer(auditSvc, platformAudit, facilities).Register(g)
 	grpcapi.NewEventServer(eventSvc, platformAudit, facilities).Register(g)
 	if hostServer != nil {
@@ -686,9 +691,11 @@ func buildEventConsumerService(cfg deploymentConfig, facilities obs.Facilities) 
 // timer poller ([07 §3.12]) shares the same relay pool. Runs both loops
 // in their own goroutines until ctx is cancelled; a per-task or
 // per-timer error is logged, not fatal — one bad task must not take down
-// the whole executor.
+// the whole executor. Returns the constructed Service so RunServer's own
+// CancelRun/ResolveApproval RPCs ([20 §3]) can call into the SAME
+// instance the task consumer and timer poller already use.
 func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, capRegistry apporchestrator.CapabilityRegistrySource,
-	toolExecSvc *apptoolexec.Service, pgPool *pgxpool.Pool, facilities obs.Facilities) {
+	toolExecSvc *apptoolexec.Service, pgPool *pgxpool.Pool, facilities obs.Facilities) *workflowexec.Service {
 	pub, _, err := jetstream.Connect(ctx, cfg.natsURL)
 	if err != nil {
 		log.Fatalf("workflow executor jetstream: %v", err)
@@ -723,6 +730,7 @@ func startWorkflowExecutor(ctx context.Context, cfg deploymentConfig, st store, 
 	}()
 
 	go pollTimers(ctx, postgres.NewFiredTimerReader(relayPool), svc)
+	return svc
 }
 
 // pollTimers finds every tenant's fired-but-unresolved timers on a fixed

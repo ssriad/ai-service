@@ -319,6 +319,14 @@ type GraphReader interface {
 // an already-tenant-bound ec, never across tenants.
 type RunReader interface {
 	RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, runID string) (shared.Principal, error)
+	// RunWorkflowInstance reads the workflow instance a run acquired, when
+	// it did ([07 §3.13] "A Run acquires a workflow instance when it
+	// needs durability" — runs.workflow_instance_id, [A5 §4.2]). Returns
+	// ("", nil) for a run that never acquired one (workflow_instance_id
+	// IS NULL) — a non-durable run, e.g. a Direct-dispatch StartRun — so
+	// a caller (RunService.ResolveApproval/CancelRun) can distinguish
+	// "no durable instance to resume/cancel" from a real error.
+	RunWorkflowInstance(ctx context.Context, ec *execctx.ExecutionContext, runID string) (string, error)
 }
 
 // GraphCommitObserver is notified, AFTER a unit of work commits, of the graph

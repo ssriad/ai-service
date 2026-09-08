@@ -8,6 +8,7 @@ import (
 	"github.com/airuntime/platform/internal/app/ports"
 	apptoolexec "github.com/airuntime/platform/internal/app/toolexec"
 	"github.com/airuntime/platform/internal/domain/approval"
+	"github.com/airuntime/platform/internal/domain/audit"
 	"github.com/airuntime/platform/internal/domain/capability"
 	"github.com/airuntime/platform/internal/domain/capreg"
 	"github.com/airuntime/platform/internal/domain/execution"
@@ -76,7 +77,8 @@ func (f *fakeDefinitions) Definition(ctx context.Context, ec *execctx.ExecutionC
 }
 
 type fakeRunReader struct {
-	byRunID map[string]shared.Principal
+	byRunID         map[string]shared.Principal
+	instanceByRunID map[string]string
 }
 
 func (f *fakeRunReader) RunPrincipal(ctx context.Context, ec *execctx.ExecutionContext, runID string) (shared.Principal, error) {
@@ -85,6 +87,13 @@ func (f *fakeRunReader) RunPrincipal(ctx context.Context, ec *execctx.ExecutionC
 		return shared.Principal{}, perr.New(perr.NotFound, "TEST_RUN_NOT_FOUND")
 	}
 	return p, nil
+}
+
+func (f *fakeRunReader) RunWorkflowInstance(ctx context.Context, ec *execctx.ExecutionContext, runID string) (string, error) {
+	if _, ok := f.byRunID[runID]; !ok {
+		return "", perr.New(perr.NotFound, "TEST_RUN_NOT_FOUND")
+	}
+	return f.instanceByRunID[runID], nil
 }
 
 // fakeUnitOfWork/fakeTx/fakeGraphAppender mirror internal/app/orchestrator's
@@ -96,6 +105,7 @@ type fakeUnitOfWork struct {
 	waits        map[string]ports.WorkflowWait // key: instanceID+"/"+nodeID
 	waitResolved map[string]bool
 	graph        *fakeGraphReader // optional: when set, Append also reflects into History
+	auditRecords []audit.Record
 }
 
 func (f *fakeUnitOfWork) Do(ctx context.Context, ec *execctx.ExecutionContext, fn func(ports.Tx) error) error {
@@ -108,9 +118,16 @@ func (t *fakeTx) Conversations() ports.ConversationStore  { return nil }
 func (t *fakeTx) Runs() ports.RunStore                    { return nil }
 func (t *fakeTx) Graph() ports.GraphAppender              { return fakeGraphAppender{t.uow} }
 func (t *fakeTx) Events() ports.EventSink                 { return nil }
-func (t *fakeTx) Audit() ports.AuditWriter                { return nil }
+func (t *fakeTx) Audit() ports.AuditWriter                { return fakeAuditWriter{t.uow} }
 func (t *fakeTx) WorkflowTasks() ports.WorkflowTaskWriter { return fakeWorkflowTaskWriter{t.uow} }
 func (t *fakeTx) WorkflowWaits() ports.WorkflowWaitWriter { return fakeWorkflowWaitWriter{t.uow} }
+
+type fakeAuditWriter struct{ uow *fakeUnitOfWork }
+
+func (w fakeAuditWriter) Record(ctx context.Context, ec *execctx.ExecutionContext, r audit.Record) error {
+	w.uow.auditRecords = append(w.uow.auditRecords, r)
+	return nil
+}
 
 type fakeGraphAppender struct{ uow *fakeUnitOfWork }
 
@@ -279,6 +296,19 @@ func toExecutionType(t *testing.T, s workflow.NodeState) execution.NodeType {
 func bootstrapEC(t *testing.T) *execctx.ExecutionContext {
 	t.Helper()
 	return execctx.System(execctx.Config{Correlation: "wi1"})
+}
+
+// callerEC is a REAL, tenant-and-principal-bound context with the given
+// scopes — what the gRPC transport actually passes into CancelRun/
+// ResolveApprovalForRun, distinct from bootstrapEC's principal-less
+// System context (what the timer poller/task consumer use).
+func callerEC(t *testing.T, scopes ...string) *execctx.ExecutionContext {
+	t.Helper()
+	ec, err := execctx.Root(execctx.Config{Tenant: "tnt", Correlation: "wi1", Principal: shared.Principal{Subject: "caller-1", Scopes: scopes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ec
 }
 
 func waitApprovalNode(t *testing.T, id workflow.NodeID) workflow.Node {
@@ -883,6 +913,166 @@ func TestResumeTimer_FiresAndReenqueues(t *testing.T) {
 	}
 	if !firedEvent {
 		t.Fatalf("expected a NodeTimerFired history append, got %+v", uow.appended)
+	}
+}
+
+// --- CancelInstance ---
+
+func TestCancelInstance_CancelsAWaitingNodeImmediately(t *testing.T) {
+	svc, uow, _ := setupWaitingInstance(t, waitApprovalNode(t, "n1"), "wfd_cancel@1")
+
+	if err := svc.CancelInstance(context.Background(), bootstrapEC(t), "wi1", "operator requested"); err != nil {
+		t.Fatalf("CancelInstance: %v", err)
+	}
+	var cancelled bool
+	for _, n := range uow.appended {
+		if n.Type == execution.NodeCancelled {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatalf("expected a NodeCancelled history append, got %+v", uow.appended)
+	}
+	if len(uow.tasks) != 0 {
+		t.Fatalf("cancelling a waiting node must not enqueue a task, got %+v", uow.tasks)
+	}
+	if !uow.waitResolved[waitKeyFor("wi1", "n1")] {
+		t.Fatal("expected the wait to be marked resolved")
+	}
+}
+
+func TestCancelInstance_RunningNodeIsNotSupported(t *testing.T) {
+	def := newTestDefinition(t, "wf.do_thing")
+	graph := &fakeGraphReader{history: map[string][]execution.Node{
+		"wi1": {historyTransition(t, "n1", workflow.NodeStateReady, 1), historyTransition(t, "n1", workflow.NodeStateScheduled, 2)},
+	}}
+	inst := &fakeInstances{byID: map[string]InstanceInfo{
+		"wi1": {TenantID: "tnt", OriginatingRunID: "run1", DefinitionID: "wfd_test@1"},
+	}}
+	defs := &fakeDefinitions{byID: map[string]workflow.Definition{"wfd_test@1": def}}
+	uow := &fakeUnitOfWork{}
+	reg, _ := capreg.NewRegistry(nil)
+
+	svc, err := New(graph, inst, defs, fakeWaitReader{uow}, &fakeRunReader{}, uow, fakeRegistry{reg}, &fakeInvoker{}, obs.NewNoop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = svc.CancelInstance(context.Background(), bootstrapEC(t), "wi1", "operator requested")
+	if err == nil || perr.AsError(err).Code() != "WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED" {
+		t.Fatalf("expected WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED, got %v", err)
+	}
+}
+
+func TestCancelInstance_AlreadyResolvedWaitIsRejected(t *testing.T) {
+	svc, _, _ := setupWaitingInstance(t, waitApprovalNode(t, "n1"), "wfd_cancel2@1")
+	if err := svc.ResumeApproval(context.Background(), bootstrapEC(t), "wi1", "n1", true, "human-1"); err != nil {
+		t.Fatal(err)
+	}
+	err := svc.CancelInstance(context.Background(), bootstrapEC(t), "wi1", "operator requested")
+	// The node already moved past Waiting (to Ready/Scheduled), so
+	// findWaitingNode finds nothing waiting anymore — the same
+	// "nothing to cancel immediately" path a running node takes.
+	if err == nil || perr.AsError(err).Code() != "WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED" {
+		t.Fatalf("expected WORKFLOWEXEC_CANCEL_RUNNING_NODE_NOT_SUPPORTED, got %v", err)
+	}
+}
+
+// --- CancelRun / ResolveApprovalForRun (run-scoped wrappers) ---
+
+func setupWaitingInstanceWithRun(t *testing.T, node workflow.Node, defID string) (*Service, *fakeUnitOfWork) {
+	t.Helper()
+	def, err := workflow.NewDefinition(workflow.DefinitionConfig{ID: workflow.DefinitionID(defID), Source: workflow.SourceStatic, Nodes: []workflow.Node{node}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := &fakeGraphReader{}
+	inst := &fakeInstances{byID: map[string]InstanceInfo{"wi1": {TenantID: "tnt", OriginatingRunID: "run1", DefinitionID: defID}}}
+	defs := &fakeDefinitions{byID: map[string]workflow.Definition{defID: def}}
+	runs := &fakeRunReader{
+		byRunID:         map[string]shared.Principal{"run1": {Subject: "p1"}},
+		instanceByRunID: map[string]string{"run1": "wi1"},
+	}
+	uow := &fakeUnitOfWork{graph: graph}
+	reg, _ := capreg.NewRegistry(nil)
+
+	svc, err := New(graph, inst, defs, fakeWaitReader{uow}, runs, uow, fakeRegistry{reg}, &fakeInvoker{}, obs.NewNoop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AdvanceInstance(context.Background(), bootstrapEC(t), "wi1"); err != nil {
+		t.Fatalf("AdvanceInstance: %v", err)
+	}
+	return svc, uow
+}
+
+func TestCancelRun_ResolvesInstanceAndCancels(t *testing.T) {
+	svc, uow := setupWaitingInstanceWithRun(t, waitApprovalNode(t, "n1"), "wfd_cancelrun@1")
+
+	if err := svc.CancelRun(context.Background(), callerEC(t, ScopeCancelRun), "run1", "operator requested"); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	var cancelled bool
+	for _, n := range uow.appended {
+		if n.Type == execution.NodeCancelled {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatalf("expected a NodeCancelled history append, got %+v", uow.appended)
+	}
+}
+
+func TestCancelRun_RunWithNoWorkflowInstanceIsRejected(t *testing.T) {
+	graph := &fakeGraphReader{}
+	inst := &fakeInstances{}
+	defs := &fakeDefinitions{}
+	runs := &fakeRunReader{byRunID: map[string]shared.Principal{"run1": {Subject: "p1"}}} // no instanceByRunID entry
+	uow := &fakeUnitOfWork{}
+	reg, _ := capreg.NewRegistry(nil)
+
+	svc, err := New(graph, inst, defs, fakeWaitReader{uow}, runs, uow, fakeRegistry{reg}, &fakeInvoker{}, obs.NewNoop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = svc.CancelRun(context.Background(), callerEC(t, ScopeCancelRun), "run1", "operator requested")
+	if err == nil || perr.AsError(err).Code() != "WORKFLOWEXEC_RUN_HAS_NO_WORKFLOW_INSTANCE" {
+		t.Fatalf("expected WORKFLOWEXEC_RUN_HAS_NO_WORKFLOW_INSTANCE, got %v", err)
+	}
+}
+
+func TestResolveApprovalForRun_ResolvesInstanceAndResumes(t *testing.T) {
+	svc, uow := setupWaitingInstanceWithRun(t, waitApprovalNode(t, "n1"), "wfd_resolverun@1")
+
+	if err := svc.ResolveApprovalForRun(context.Background(), callerEC(t, ScopeResolveApproval), "run1", "n1", true, "human-1"); err != nil {
+		t.Fatalf("ResolveApprovalForRun: %v", err)
+	}
+	if len(uow.tasks) != 1 || uow.tasks[0].NodeID != "n1" {
+		t.Fatalf("expected n1 re-enqueued after approval, got %+v", uow.tasks)
+	}
+}
+
+func TestCancelRun_RequiresScope(t *testing.T) {
+	svc, uow := setupWaitingInstanceWithRun(t, waitApprovalNode(t, "n1"), "wfd_cancelscope@1")
+
+	err := svc.CancelRun(context.Background(), callerEC(t), "run1", "operator requested")
+	if err == nil || perr.AsError(err).Code() != "SCOPE_REQUIRED" {
+		t.Fatalf("expected SCOPE_REQUIRED, got %v", err)
+	}
+	if len(uow.auditRecords) != 1 || uow.auditRecords[0].EventType != audit.EventAuthDecision || uow.auditRecords[0].Decision != audit.Deny {
+		t.Fatalf("expected exactly 1 Deny auth_decision record, got %+v", uow.auditRecords)
+	}
+}
+
+func TestResolveApprovalForRun_RequiresScope(t *testing.T) {
+	svc, uow := setupWaitingInstanceWithRun(t, waitApprovalNode(t, "n1"), "wfd_resolvescope@1")
+
+	err := svc.ResolveApprovalForRun(context.Background(), callerEC(t), "run1", "n1", true, "human-1")
+	if err == nil || perr.AsError(err).Code() != "SCOPE_REQUIRED" {
+		t.Fatalf("expected SCOPE_REQUIRED, got %v", err)
+	}
+	if len(uow.auditRecords) != 1 || uow.auditRecords[0].EventType != audit.EventAuthDecision || uow.auditRecords[0].Decision != audit.Deny {
+		t.Fatalf("expected exactly 1 Deny auth_decision record, got %+v", uow.auditRecords)
 	}
 }
 

@@ -480,6 +480,8 @@ flowchart TB
 
 The engine is a **general durable execution service**, not an AI component. Its API mentions nothing about conversations, models, or agents.
 
+**This is the engine's own conceptual API, not a 1:1 public gRPC surface.** [20]'s actual service catalogue has no `WorkflowService`; durable-workflow operations are exposed through `RunService` instead (`CancelRun`, `ResolveApproval` — [20 §3]'s own implementation-status note), each resolving `runs.workflow_instance_id` ([§3.13] below) to reach the instance this table describes operating on. `StartInstance` (implicit in `StartRun`'s own durable-mode path), generic `SignalInstance`, `QueryInstance`, `GetHistory`, and `ScheduleWorkflow` are not yet exposed publicly at all — named here as a real gap between this section and [20], not silently assumed resolved.
+
 | Operation | Purpose |
 |---|---|
 | `StartInstance(definition_ref, input, options)` | Begin execution; returns an instance handle |
